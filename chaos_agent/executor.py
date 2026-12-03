@@ -18,6 +18,7 @@ from tenacity import (
 )
 
 from chaos_agent.analyzer import analyze_experiment
+from chaos_agent.metrics import ExperimentMetrics, calculate_experiment_metrics
 from chaos_agent.models import ChaosExperiment, ChaosPlan, FaultType
 from chaos_agent.probe import (
     DEFAULT_API_BASE_URL,
@@ -66,6 +67,8 @@ class ExperimentResult(BaseModel):
     observations: StageObservations = Field(default_factory=StageObservations)
     inject_ok: bool = True
     cleanup_ok: bool = True
+    cleanup_completed_at: str | None = None
+    metrics: ExperimentMetrics | None = None
     error: str | None = None
     started_at: str = ""
     finished_at: str = ""
@@ -418,6 +421,9 @@ def node_execute_experiment(state: ExecutorState) -> ExecutorState:
         cleanup_ok, cleanup_err = _cleanup_fault(exp, base_url, inject_ok)
         if cleanup_err:
             errors.append(cleanup_err)
+        cleanup_completed_at = (
+            datetime.now(timezone.utc).isoformat() if cleanup_ok else None
+        )
 
     # ── 5. Recovery (only after cleanup, only if a fault was really active) ──
     if probe_key and inject_ok:
@@ -427,6 +433,13 @@ def node_execute_experiment(state: ExecutorState) -> ExecutorState:
         logger.info("recovery: %d probe cycle(s)", len(observations.recovery))
     elif probe_key:
         logger.warning("Skipping recovery observation: fault was not injected")
+
+    # ── 6. Metrics (pure calculation over the three stages) ──
+    metrics = calculate_experiment_metrics(
+        observations.model_dump(),
+        inject_ok=inject_ok,
+        cleanup_completed_at=cleanup_completed_at,
+    )
 
     error = "; ".join(errors) or None
     finished_at = datetime.now(timezone.utc).isoformat()
@@ -442,6 +455,8 @@ def node_execute_experiment(state: ExecutorState) -> ExecutorState:
         observations=observations,
         inject_ok=inject_ok,
         cleanup_ok=cleanup_ok,
+        cleanup_completed_at=cleanup_completed_at,
+        metrics=metrics,
         error=error,
         started_at=started_at,
         finished_at=finished_at,
