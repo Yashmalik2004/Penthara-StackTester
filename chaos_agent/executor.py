@@ -20,6 +20,7 @@ from tenacity import (
 from chaos_agent.analyzer import analyze_experiment
 from chaos_agent.metrics import ExperimentMetrics, calculate_experiment_metrics
 from chaos_agent.models import ChaosExperiment, ChaosPlan, FaultType
+from chaos_agent.resilience import ResilienceAssessment, assess_resilience
 from chaos_agent.probe import (
     DEFAULT_API_BASE_URL,
     PROBE_ENDPOINTS,
@@ -69,6 +70,10 @@ class ExperimentResult(BaseModel):
     cleanup_ok: bool = True
     cleanup_completed_at: str | None = None
     metrics: ExperimentMetrics | None = None
+    resilience_assessment: ResilienceAssessment | None = Field(
+        default=None,
+        description="Deterministic resilience score/classification; `status` keeps its health-check meaning",
+    )
     error: str | None = None
     started_at: str = ""
     finished_at: str = ""
@@ -354,6 +359,7 @@ def node_execute_experiment(state: ExecutorState) -> ExecutorState:
             inject_ok=False,
             error=err,
         )
+        result.resilience_assessment = assess_resilience(result.model_dump(mode="json"))
         results = list(state.get("results", []))
         results.append(result.model_dump())
         return {"results": results, "current_index": idx + 1}
@@ -462,12 +468,16 @@ def node_execute_experiment(state: ExecutorState) -> ExecutorState:
         finished_at=finished_at,
         actual_duration_seconds=round(actual_duration, 2),
     )
+    # ── 7. Resilience assessment (deterministic, after metrics) ──
+    result.resilience_assessment = assess_resilience(result.model_dump(mode="json"))
 
     results = list(state.get("results", []))
     results.append(result.model_dump())
     logger.info(
-        "Result: %s → %s (inject=%s cleanup=%s)",
-        exp.experiment_id, status.value, inject_ok, cleanup_ok,
+        "Result: %s → health=%s resilience=%s score=%s (inject=%s cleanup=%s)",
+        exp.experiment_id, status.value,
+        result.resilience_assessment.classification.value,
+        result.resilience_assessment.overall_score, inject_ok, cleanup_ok,
     )
     return {"results": results}
 
