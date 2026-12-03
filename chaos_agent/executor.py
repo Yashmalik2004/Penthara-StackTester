@@ -19,6 +19,12 @@ from tenacity import (
 
 from chaos_agent.analyzer import analyze_experiment
 from chaos_agent.models import ChaosExperiment, ChaosPlan, FaultType
+from chaos_agent.probe import (
+    DEFAULT_API_BASE_URL,
+    PROBE_ENDPOINTS,
+    make_probe_key,
+    probe_service,
+)
 
 logger = logging.getLogger("chaos_agent.executor")
 
@@ -30,6 +36,11 @@ DEFAULT_PROXY_API_MAP: dict[str, str] = {
 
 DEFAULT_HEALTHCHECK_URL = "http://localhost:8081/health"
 
+# Three-stage observation settings
+BASELINE_PROBE_CYCLES = 3
+RECOVERY_PROBE_CYCLES = 3
+DURING_FAULT_PROBE_INTERVAL_SECONDS = 2.0
+
 
 # ── Result models ────────────────────────────────────────────
 
@@ -38,12 +49,21 @@ class ServiceStatus(str, Enum):
     DEGRADED = "degraded"
     FAILED = "failed"
 
+class StageObservations(BaseModel):
+    """Probe results (each a ``probe_service()`` dict) grouped by experiment stage."""
+    baseline: list[dict[str, Any]] = Field(default_factory=list)
+    during_fault: list[dict[str, Any]] = Field(default_factory=list)
+    recovery: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class ExperimentResult(BaseModel):
     experiment_id: str
     target_service: str
     fault_type: str
     status: ServiceStatus
     health_response: dict[str, Any] = Field(default_factory=dict)
+    probe_key: str | None = None
+    observations: StageObservations = Field(default_factory=StageObservations)
     inject_ok: bool = True
     cleanup_ok: bool = True
     error: str | None = None
@@ -186,12 +206,94 @@ def _check_health(healthcheck_url: str) -> tuple[ServiceStatus, dict[str, Any]]:
         return ServiceStatus.FAILED, {"error": str(exc)}
 
 
+# ── Helpers: three-stage observation ─────────────────────────
+
+def _safe_probe(api_base_url: str, target_service: str, key: str) -> dict[str, Any]:
+    """Run probe_service(); convert any unexpected exception into a failed result."""
+    try:
+        return probe_service(api_base_url, target_service, key)
+    except Exception as exc:
+        logger.error("probe raised unexpectedly (%s): %s", target_service, exc)
+        return {
+            "target_service": target_service,
+            "key": key,
+            "success": False,
+            "observations": [],
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def _probe_cycles(
+    api_base_url: str, target_service: str, key: str, cycles: int,
+) -> list[dict[str, Any]]:
+    """Run a fixed number of sequential PUT/GET probe cycles."""
+    return [_safe_probe(api_base_url, target_service, key) for _ in range(cycles)]
+
+
+def _observe_during_fault(
+    api_base_url: str,
+    target_service: str,
+    key: str,
+    duration_seconds: float,
+    interval_seconds: float = DURING_FAULT_PROBE_INTERVAL_SECONDS,
+) -> list[dict[str, Any]]:
+    """Probe every ``interval_seconds`` until ``duration_seconds`` have elapsed.
+
+    Probes are sequential (never overlapping). Sampling slots are measured from the
+    start of each probe, so probe time is subtracted from the following sleep; if a
+    probe overruns its slot, the next one starts immediately. No new probe starts
+    once the deadline is reached.
+    """
+    results: list[dict[str, Any]] = []
+    start = time.monotonic()
+    deadline = start + duration_seconds
+    next_probe_at = start
+
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        if now < next_probe_at:
+            time.sleep(min(next_probe_at, deadline) - now)
+            continue
+        results.append(_safe_probe(api_base_url, target_service, key))
+        next_probe_at = max(next_probe_at + interval_seconds, time.monotonic())
+
+    logger.info(
+        "during_fault: %d probe cycle(s) over %.1fs", len(results), time.monotonic() - start,
+    )
+    return results
+
+
+def _cleanup_fault(
+    exp: ChaosExperiment, base_url: str, inject_ok: bool,
+) -> tuple[bool, str | None]:
+    """Remove the toxic / re-enable the proxy. Returns (cleanup_ok, error)."""
+    try:
+        if exp.fault_type == FaultType.PARTITION:
+            _enable_proxy(base_url, exp.target_service)
+        else:
+            _remove_toxic(base_url, exp.target_service, _toxic_name(exp))
+        return True, None
+    except httpx.HTTPStatusError as exc:
+        if not inject_ok and exc.response.status_code == 404:
+            # Injection never created the toxic, so there is nothing to remove.
+            logger.info("cleanup: no toxic present (injection had failed)")
+            return True, None
+        logger.error("cleanup failed: %s", exc)
+        return False, f"cleanup failed: {exc}"
+    except Exception as exc:
+        logger.error("cleanup failed: %s", exc)
+        return False, f"cleanup failed: {exc}"
+
+
 # ── LangGraph state ──────────────────────────────────────────
 
 class ExecutorState(TypedDict, total=False):
     plan: dict[str, Any]
     proxy_api_map: dict[str, str]
     healthcheck_url: str
+    api_base_url: str
     compose_project_dir: str
     experiments: list[dict[str, Any]]
     current_index: int
@@ -225,12 +327,17 @@ def node_load_plan(state: ExecutorState) -> ExecutorState:
 
 
 def node_execute_experiment(state: ExecutorState) -> ExecutorState:
-    """Run one experiment: inject → wait → healthcheck → cleanup."""
+    """Run one experiment.
+
+    baseline probes → inject → during-fault probes (for duration) → healthcheck
+    → cleanup (always, via finally) → recovery probes.
+    """
     idx = state["current_index"]
     exp_data = state["experiments"][idx]
     exp = ChaosExperiment(**exp_data)
     proxy_api_map: dict[str, str] = state.get("proxy_api_map", DEFAULT_PROXY_API_MAP)
     healthcheck_url: str = state.get("healthcheck_url", DEFAULT_HEALTHCHECK_URL)
+    api_base_url: str = state.get("api_base_url", DEFAULT_API_BASE_URL)
 
     base_url = proxy_api_map.get(exp.target_service)
     if not base_url:
@@ -258,10 +365,24 @@ def node_execute_experiment(state: ExecutorState) -> ExecutorState:
     t0 = time.monotonic()
     inject_ok = True
     cleanup_ok = True
-    error: str | None = None
+    errors: list[str] = []
     is_partition = exp.fault_type == FaultType.PARTITION
+    observations = StageObservations()
+    status, health_body = ServiceStatus.FAILED, {}
 
-    # ── 1. Inject fault ──────────────────────────────────────
+    probeable = exp.target_service in PROBE_ENDPOINTS
+    probe_key = make_probe_key(exp.experiment_id) if probeable else None
+    if not probeable:
+        logger.info("No probe endpoint for target '%s', skipping probes", exp.target_service)
+
+    # ── 1. Baseline (before any fault) ───────────────────────
+    if probe_key:
+        observations.baseline = _probe_cycles(
+            api_base_url, exp.target_service, probe_key, BASELINE_PROBE_CYCLES,
+        )
+        logger.info("baseline: %d probe cycle(s)", len(observations.baseline))
+
+    # ── 2. Inject fault ──────────────────────────────────────
     try:
         if is_partition:
             _disable_proxy(base_url, exp.target_service)
@@ -270,29 +391,44 @@ def node_execute_experiment(state: ExecutorState) -> ExecutorState:
             _inject_toxic(base_url, exp.target_service, payload)
     except Exception as exc:
         inject_ok = False
-        error = f"inject failed: {exc}"
-        logger.error(error)
+        errors.append(f"inject failed: {exc}")
+        logger.error("inject failed: %s", exc)
 
-    # ── 2. Wait duration ─────────────────────────────────────
-    wait_secs = exp.duration_seconds
-    logger.info("Waiting %ds for fault to take effect...", wait_secs)
-    time.sleep(wait_secs)
-
-    # ── 3. Healthcheck ───────────────────────────────────────
-    status, health_body = _check_health(healthcheck_url)
-    logger.info("Healthcheck after fault: status=%s  body=%s", status.value, health_body)
-
-    # ── 4. Cleanup ───────────────────────────────────────────
+    # ── 3. During fault → healthcheck; cleanup is always attempted ──
     try:
-        if is_partition:
-            _enable_proxy(base_url, exp.target_service)
+        if inject_ok:
+            logger.info("Fault active for %ds, observing...", exp.duration_seconds)
+            try:
+                if probe_key:
+                    observations.during_fault = _observe_during_fault(
+                        api_base_url, exp.target_service, probe_key, exp.duration_seconds,
+                    )
+                else:
+                    time.sleep(exp.duration_seconds)
+            except Exception as exc:
+                errors.append(f"during-fault observation failed: {exc}")
+                logger.error("during-fault observation failed: %s", exc)
         else:
-            _remove_toxic(base_url, exp.target_service, _toxic_name(exp))
-    except Exception as exc:
-        cleanup_ok = False
-        error = (error + "; " if error else "") + f"cleanup failed: {exc}"
-        logger.error("cleanup failed: %s", exc)
+            logger.warning("Skipping during-fault observation: fault was not injected")
 
+        status, health_body = _check_health(healthcheck_url)
+        logger.info("Healthcheck after fault: status=%s  body=%s", status.value, health_body)
+    finally:
+        # ── 4. Cleanup ───────────────────────────────────────
+        cleanup_ok, cleanup_err = _cleanup_fault(exp, base_url, inject_ok)
+        if cleanup_err:
+            errors.append(cleanup_err)
+
+    # ── 5. Recovery (only after cleanup, only if a fault was really active) ──
+    if probe_key and inject_ok:
+        observations.recovery = _probe_cycles(
+            api_base_url, exp.target_service, probe_key, RECOVERY_PROBE_CYCLES,
+        )
+        logger.info("recovery: %d probe cycle(s)", len(observations.recovery))
+    elif probe_key:
+        logger.warning("Skipping recovery observation: fault was not injected")
+
+    error = "; ".join(errors) or None
     finished_at = datetime.now(timezone.utc).isoformat()
     actual_duration = time.monotonic() - t0
 
@@ -302,6 +438,8 @@ def node_execute_experiment(state: ExecutorState) -> ExecutorState:
         fault_type=exp.fault_type.value,
         status=status,
         health_response=health_body,
+        probe_key=probe_key,
+        observations=observations,
         inject_ok=inject_ok,
         cleanup_ok=cleanup_ok,
         error=error,
@@ -399,6 +537,7 @@ def build_executor_graph() -> StateGraph:
             "plan": <chaos_plan_dict>,
             "proxy_api_map": {"redis": "http://localhost:8474", ...},  # optional
             "healthcheck_url": "http://localhost:8081/health",         # optional
+            "api_base_url": "http://localhost:8081",                   # optional
         })
     """
     workflow = StateGraph(ExecutorState)
