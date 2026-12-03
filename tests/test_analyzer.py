@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
-from chaos_agent import analyzer, executor
-from chaos_agent.analyzer import (
+from stacktester import analyzer, executor
+from stacktester.analyzer import (
     REQUIRED_SECTIONS,
     RCA_SYSTEM_PROMPT,
     analyze_experiment,
@@ -20,8 +20,8 @@ from chaos_agent.analyzer import (
     missing_sections,
     summarize_probe_errors,
 )
-from chaos_agent.metrics import calculate_experiment_metrics
-from chaos_agent.models import ChaosExperiment
+from stacktester.metrics import calculate_experiment_metrics
+from stacktester.models import ChaosExperiment
 
 T0 = "2026-01-01T12:00:00+00:00"
 

@@ -1,4 +1,4 @@
-"""Deterministic tests for chaos_agent.resilience (no network, no LLM)."""
+"""Deterministic tests for stacktester.resilience (no network, no LLM)."""
 from __future__ import annotations
 
 import copy
@@ -9,8 +9,8 @@ from typing import Any
 import httpx
 import pytest
 
-from chaos_agent import analyzer, executor
-from chaos_agent.resilience import (
+from stacktester import analyzer, executor
+from stacktester.resilience import (
     WEIGHTS,
     ResilienceClassification as RC,
     assess_resilience,
@@ -273,7 +273,7 @@ def test_classification_thresholds(score: float, label: RC) -> None:
 def test_override_low_success_rate_cannot_be_resilient(monkeypatch: pytest.MonkeyPatch) -> None:
     # With default bands <50% success scores 0 availability and can't reach 85;
     # widen the band so the override itself is what is tested.
-    from chaos_agent import resilience
+    from stacktester import resilience
     monkeypatch.setattr(resilience, "AVAILABILITY_BANDS", [(0.0, 100)])
     a = assess_resilience(result(metrics(20, 21, 20, during_success=40)))
     assert a.overall_score == 100.0

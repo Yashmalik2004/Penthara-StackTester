@@ -14,7 +14,7 @@ import logging
 import sys
 from pathlib import Path
 
-from chaos_agent.planner import build_planner_graph
+from stacktester.planner import build_planner_graph
 
 logging.basicConfig(
     level=logging.INFO,
@@ -43,7 +43,7 @@ def main() -> None:
 
     plan = result["chaos_plan"]
     print("\n" + "=" * 70)
-    print("  CHAOS EXPERIMENT PLAN")
+    print("  STACKTESTER EXPERIMENT PLAN")
     print("=" * 70)
     print(json.dumps(plan, indent=2, ensure_ascii=False))
 

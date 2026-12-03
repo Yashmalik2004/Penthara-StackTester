@@ -1,4 +1,4 @@
-"""Unit tests for chaos_agent.probe (no network: uses httpx.MockTransport)."""
+"""Unit tests for stacktester.probe (no network: uses httpx.MockTransport)."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,7 @@ from typing import Callable
 import httpx
 import pytest
 
-from chaos_agent.probe import make_probe_key, probe_service
+from stacktester.probe import make_probe_key, probe_service
 
 BASE = "http://api.test"
 

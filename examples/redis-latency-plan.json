@@ -1,0 +1,27 @@
+{
+  "summary": "Single Redis latency experiment for StackTester local validation.",
+  "total_experiments": 1,
+  "experiments": [
+    {
+      "experiment_id": "stacktester-redis-latency-01",
+      "target_service": "redis",
+      "fault_type": "latency",
+      "duration_seconds": 6,
+      "rationale": "Validate application performance under Redis network latency.",
+      "expected_impact": "Increased Redis-dependent API response times.",
+      "risk_level": "low",
+      "rollback": "Remove the injected latency toxic.",
+      "latency_ms": 300,
+      "jitter_ms": 50,
+      "rate_kb": null,
+      "timeout_ms": null,
+      "average_size": null,
+      "size_variation": null,
+      "delay_us": null
+    }
+  ],
+  "execution_order": [
+    "stacktester-redis-latency-01"
+  ],
+  "warnings": []
+}

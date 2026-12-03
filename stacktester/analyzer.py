@@ -14,11 +14,11 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
-from chaos_agent.metrics import ExperimentMetrics
-from chaos_agent.models import ChaosExperiment
-from chaos_agent.resilience import ResilienceAssessment
+from stacktester.metrics import ExperimentMetrics
+from stacktester.models import ChaosExperiment
+from stacktester.resilience import ResilienceAssessment
 
-logger = logging.getLogger("chaos_agent.analyzer")
+logger = logging.getLogger("stacktester.analyzer")
 
 COMPOSE_SERVICES = ["api", "redis", "postgres", "toxiproxy-redis", "toxiproxy-db"]
 
@@ -495,15 +495,15 @@ def save_rca_report(
     markdown: str,
     reports_dir: Path | None = None,
 ) -> Path:
-    """Save RCA markdown to reports/chaos_report_{exp_id}.md."""
+    """Save RCA markdown to reports/stacktester_report_{exp_id}.md."""
     out_dir = reports_dir or REPORTS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    filename = f"chaos_report_{experiment_id}.md"
+    filename = f"stacktester_report_{experiment_id}.md"
     path = out_dir / filename
 
     header = (
-        f"# Chaos Report: {experiment_id}\n"
+        f"# StackTester Report: {experiment_id}\n"
         f"_Generated: {datetime.now(timezone.utc).isoformat()}_\n\n"
     )
     path.write_text(header + markdown, encoding="utf-8")

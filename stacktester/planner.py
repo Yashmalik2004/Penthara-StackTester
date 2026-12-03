@@ -9,10 +9,10 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph
 
-from chaos_agent.compose_parser import build_dependency_graph, parse_compose
-from chaos_agent.models import ChaosPlan, DependencyGraph, ServiceInfo
+from stacktester.compose_parser import build_dependency_graph, parse_compose
+from stacktester.models import ChaosPlan, DependencyGraph, ServiceInfo
 
-logger = logging.getLogger("chaos_agent.planner")
+logger = logging.getLogger("stacktester.planner")
 
 
 # ── State ────────────────────────────────────────────────────

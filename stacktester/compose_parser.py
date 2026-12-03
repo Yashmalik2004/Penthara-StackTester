@@ -6,7 +6,7 @@ from typing import Any
 
 import yaml
 
-from chaos_agent.models import (
+from stacktester.models import (
     DependencyEdge,
     DependencyGraph,
     ServiceInfo,

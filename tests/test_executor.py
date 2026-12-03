@@ -11,8 +11,8 @@ from typing import Any
 import httpx
 import pytest
 
-from chaos_agent import executor
-from chaos_agent.executor import ServiceStatus
+from stacktester import executor
+from stacktester.executor import ServiceStatus
 
 API = "http://api.test"
 

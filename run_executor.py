@@ -13,7 +13,7 @@ import logging
 import sys
 from pathlib import Path
 
-from chaos_agent.executor import build_executor_graph
+from stacktester.executor import build_executor_graph
 
 logging.basicConfig(
     level=logging.INFO,

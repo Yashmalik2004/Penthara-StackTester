@@ -14,8 +14,8 @@ import time
 
 import httpx
 
-from chaos_agent.client import ToxiproxyClient
-from chaos_agent.scenarios import ChaosScenarios, ProxyTarget
+from stacktester.client import ToxiproxyClient
+from stacktester.scenarios import ChaosScenarios, ProxyTarget
 
 logging.basicConfig(
     level=logging.INFO,

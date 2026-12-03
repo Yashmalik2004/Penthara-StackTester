@@ -1,7 +1,7 @@
 """Pure metric calculations over three-stage probe observations.
 
 Input format: each stage is a list of *probe cycles*, where a cycle is the dict
-returned by ``chaos_agent.probe.probe_service()`` (or the executor's failure
+returned by ``stacktester.probe.probe_service()`` (or the executor's failure
 fallback)::
 
     {"success": bool, "observations": [<request>, ...], ...}

@@ -6,9 +6,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from chaos_agent.client import ToxiproxyClient
+from stacktester.client import ToxiproxyClient
 
-logger = logging.getLogger("chaos_agent.scenarios")
+logger = logging.getLogger("stacktester.scenarios")
 
 
 @dataclass

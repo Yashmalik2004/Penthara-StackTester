@@ -158,7 +158,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await app.state.pg_pool.close()
 
 
-app = FastAPI(title="Chaos Test API", lifespan=lifespan)
+app = FastAPI(
+    title="StackTester API",
+    description="Local application used for StackTester resilience experiments.",
+    lifespan=lifespan,
+)
 
 
 # ── Health ───────────────────────────────────────────────────

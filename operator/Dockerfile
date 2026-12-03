@@ -5,8 +5,8 @@ WORKDIR /app
 COPY operator/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy chaos_agent module (reused by operator)
-COPY chaos_agent/ /app/chaos_agent/
+# Copy stacktester module (reused by operator)
+COPY stacktester/ /app/stacktester/
 
 # Copy operator code
 COPY operator/operator.py /app/operator.py

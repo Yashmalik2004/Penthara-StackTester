@@ -17,18 +17,18 @@ from tenacity import (
     wait_exponential,
 )
 
-from chaos_agent.analyzer import analyze_experiment
-from chaos_agent.metrics import ExperimentMetrics, calculate_experiment_metrics
-from chaos_agent.models import ChaosExperiment, ChaosPlan, FaultType
-from chaos_agent.resilience import ResilienceAssessment, assess_resilience
-from chaos_agent.probe import (
+from stacktester.analyzer import analyze_experiment
+from stacktester.metrics import ExperimentMetrics, calculate_experiment_metrics
+from stacktester.models import ChaosExperiment, ChaosPlan, FaultType
+from stacktester.resilience import ResilienceAssessment, assess_resilience
+from stacktester.probe import (
     DEFAULT_API_BASE_URL,
     PROBE_ENDPOINTS,
     make_probe_key,
     probe_service,
 )
 
-logger = logging.getLogger("chaos_agent.executor")
+logger = logging.getLogger("stacktester.executor")
 
 # ── Default config ───────────────────────────────────────────
 DEFAULT_PROXY_API_MAP: dict[str, str] = {
@@ -512,7 +512,7 @@ def node_analyze(state: ExecutorState) -> ExecutorState:
             "report_path": "",
         }
 
-    analyses = list(state.get("analyses", []))
+    analyses = list(state.get("analyses") or [])
     analyses.append(analysis)
     return {"analyses": analyses, "current_index": idx + 1}
 

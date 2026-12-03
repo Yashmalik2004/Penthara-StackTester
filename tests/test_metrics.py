@@ -1,4 +1,4 @@
-"""Unit tests for chaos_agent.metrics (deterministic, no network)."""
+"""Unit tests for stacktester.metrics (deterministic, no network)."""
 from __future__ import annotations
 
 import json
@@ -9,8 +9,8 @@ from typing import Any
 import httpx
 import pytest
 
-from chaos_agent import executor
-from chaos_agent.metrics import (
+from stacktester import executor
+from stacktester.metrics import (
     RecoveryStatus,
     calculate_experiment_metrics,
     calculate_recovery_time,

@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-logger = logging.getLogger("chaos_agent.client")
+logger = logging.getLogger("stacktester.client")
 
 
 class ToxiproxyClient:

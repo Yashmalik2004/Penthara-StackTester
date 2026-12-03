@@ -20,7 +20,7 @@ from urllib.parse import quote
 import httpx
 from pydantic import BaseModel, Field
 
-logger = logging.getLogger("chaos_agent.probe")
+logger = logging.getLogger("stacktester.probe")
 
 # target_service → API path prefix
 PROBE_ENDPOINTS: dict[str, str] = {

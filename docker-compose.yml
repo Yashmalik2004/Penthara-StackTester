@@ -1,3 +1,5 @@
+name: stacktester
+
 version: "3.9"
 
 x-toxiproxy-image: &toxiproxy-image

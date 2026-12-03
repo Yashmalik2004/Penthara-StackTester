@@ -3,7 +3,7 @@
 Reconcile loop:
   CR create → Planning (optional) → Executing → Analyzing → Completed / Failed
 
-Reuses existing chaos_agent.planner and chaos_agent.executor LangGraph graphs.
+Reuses existing stacktester.planner and stacktester.executor LangGraph graphs.
 """
 from __future__ import annotations
 
@@ -17,9 +17,9 @@ import kopf
 from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 
-from chaos_agent.executor import build_executor_graph
-from chaos_agent.models import ChaosExperiment, ChaosPlan, FaultType, RiskLevel
-from chaos_agent.planner import build_planner_graph
+from stacktester.executor import build_executor_graph
+from stacktester.models import ChaosExperiment, ChaosPlan, FaultType, RiskLevel
+from stacktester.planner import build_planner_graph
 
 from metrics import (
     executor_errors_total,
