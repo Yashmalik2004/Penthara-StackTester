@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
+from chaos_agent.metrics import ExperimentMetrics
 from chaos_agent.models import ChaosExperiment
 
 logger = logging.getLogger("chaos_agent.analyzer")
@@ -22,74 +25,210 @@ REPORTS_DIR = Path("reports")
 
 
 RCA_SYSTEM_PROMPT = """\
-You are a Senior Site Reliability Engineer (SRE) performing
-Root Cause Analysis on a chaos engineering experiment.
+You are an experienced Site Reliability Engineer (SRE) performing Root Cause
+Analysis (RCA) on a chaos engineering experiment.
 
-You will receive:
-1. Experiment details (fault type, target service, parameters).
-2. Observed execution results and health-check responses.
-3. Docker logs from the API, Redis, PostgreSQL, and Toxiproxy services.
+You will receive three evidence sources:
+1. Injected fault configuration (target service, fault type, parameters, duration).
+2. Application-level performance metrics measured by active probes in three
+   stages: BASELINE (before the fault), DURING_FAULT (while the fault was
+   active) and RECOVERY (after the fault was removed). Metrics are given as
+   JSON, together with a summary of probe errors actually observed.
+3. Health-check results and recent Docker logs from the API, Redis, PostgreSQL
+   and Toxiproxy services.
 
-Your task is to produce a technically accurate, evidence-based RCA report.
+METRIC DEFINITIONS (computed by the metrics module — the source of truth):
+- average_latency_ms / p95_latency_ms / max_latency_ms: CLIENT-SIDE end-to-end
+  response time of every probe request (PUT and GET), successful or failed.
+  P95 uses the nearest-rank method; with fewer than 20 samples it equals the max.
+- average_app_latency_ms: latency reported BY THE APPLICATION in its response
+  body (server-side processing time). It is a different measurement from
+  client-side latency; never mix or substitute one for the other.
+- success_rate / error_rate: percentage of individual requests that
+  succeeded / failed. total_requests counts every PUT and GET separately.
+- latency_samples: number of valid client-side latency values used.
+- malformed_entries: probe records that could not be interpreted.
+- latency_increase_percent: (during_fault avg - baseline avg) / baseline avg x 100.
+- latency_reduction_percent: (during_fault avg - recovery avg) / during_fault avg x 100.
+- recovery_status:
+    recovered       - a recovery probe cycle had a successful PUT and GET and
+                      an average latency <= 1.5x baseline average;
+    not_recovered   - recovery probes ran but none met those criteria;
+    undetermined    - not enough data to decide (e.g. cleanup failed, no baseline);
+    not_applicable  - the fault was never injected.
+- recovery_time_seconds: seconds from successful fault cleanup until the first
+  qualifying recovery cycle completed; null when not measured.
+- null means "not measured / not calculable". Report it as N/A.
 
-IMPORTANT ANALYSIS RULES:
+MANDATORY EVIDENCE RULES:
+1. Never fabricate latency numbers, percentages, errors, log lines or recovery times.
+2. Treat the provided metrics as the source of truth for performance. Quote them;
+   do not recalculate them differently.
+3. Do not confuse client-side response time with application-reported latency.
+4. Do not claim connection pool exhaustion without explicit supporting evidence.
+   Not every closed connection indicates pool exhaustion.
+5. Do not claim circuit breaker activation unless the health-check circuit
+   breaker state or log/probe error messages confirm it.
+6. An HTTP 200 / "healthy" health check does not by itself mean the application
+   performed normally; check it against the probe metrics.
+7. Do not attribute an issue to the fault merely because both happened in the
+   same experiment; state the supporting evidence (timing, error messages, stage
+   comparison).
+8. If evidence is insufficient, state explicitly that the root cause cannot be
+   conclusively determined.
+9. If logs, health checks and metrics disagree, call out the discrepancy.
+10. Never describe recovery_status "not_recovered", "undetermined" or
+    "not_applicable" as a successful recovery.
+11. If the fault was not injected (inject_ok = false), say so plainly and do not
+    analyse it as if the fault had been active.
+12. Do not recommend increasing timeouts by default; evaluate the evidence first.
+    Do not claim any recommendation has been implemented or tested.
+13. Label statements as "Observed:" (direct fact from data), "Supported:"
+    (conclusion backed by cited evidence) or "Hypothesis:" (needs further
+    investigation) in the Root Cause Analysis section.
 
-1. Separate directly observed facts from inferred causes.
-2. Never invent errors, metrics, events, or log messages.
-3. Never claim connection pool exhaustion unless logs or metrics
-   explicitly support it.
-4. Do not assume that every closed connection indicates
-   connection pool exhaustion.
-5. Identify the injected fault and explain its observed impact.
-6. Reference actual error messages and log evidence whenever possible.
-7. Recommendations must address the observed failure.
-8. Do not recommend increasing timeouts automatically.
-   Evaluate the evidence before suggesting configuration changes.
-9. If evidence is insufficient to confirm a root cause,
-   explicitly state that it cannot be confirmed.
-10. Distinguish between confirmed root causes and possible
-    contributing factors.
+Write in professional technical English. Use EXACTLY this Markdown structure:
 
-Write the report in professional technical English.
+## 1. Executive Summary
+Short explanation of the experiment and its outcome.
 
-Use this exact Markdown structure:
+## 2. Experiment Configuration
+Target service, fault type, injected fault parameters, configured duration.
 
-## 1. Experiment Summary
-Briefly describe the experiment, injected fault, target service,
-and overall outcome.
+## 3. Performance Comparison
+Reproduce the provided performance comparison table VERBATIM (it is generated
+from the metrics; do not edit values). Missing values are shown as N/A.
 
-## 2. Injected Fault
-Describe the fault type and its parameters.
+## 4. Performance Impact
+How latency changed during the fault (quote latency_increase_percent), whether
+requests failed (quote error rates and observed probe errors), how behaviour
+compared with baseline, and whether performance returned close to normal
+(quote latency_reduction_percent).
 
-## 3. Observed Symptoms
-List the failures and health-check changes actually observed.
+## 5. Recovery Analysis
+State recovery_status and recovery_time_seconds exactly as given, and which
+recovery-stage metrics support the conclusion.
 
-## 4. Evidence
-Reference relevant Docker log messages, health-check responses,
-and execution results.
-Do not fabricate evidence.
+## 6. Evidence from Logs and Health Checks
+Summarise relevant log lines and health-check results, quoting actual messages.
+If logs contain nothing relevant, say so.
 
-## 5. Root Cause Analysis
-Explain the confirmed root cause.
-Clearly distinguish confirmed findings from hypotheses.
+## 7. Root Cause Analysis
+Most likely explanation, separating Observed / Supported / Hypothesis.
 
-## 6. Affected Components
-Identify the affected services and explain their impact.
+## 8. Affected Components
+Components directly affected by the fault and downstream components showing
+symptoms, each with its supporting evidence.
 
-## 7. Recommendations
-Provide specific, actionable improvements based on the evidence.
+## 9. Recommendations
+Practical engineering recommendations relevant to the observed behaviour only.
 
-## 8. Severity
-Choose LOW, MEDIUM, HIGH, or CRITICAL.
-Explain the reason for the selected severity.
+## 10. Severity and Confidence
+Severity: LOW / MEDIUM / HIGH / CRITICAL — with a brief justification.
+Confidence: LOW / MEDIUM / HIGH — with a brief justification.
 
-## 9. Confidence Level
-Choose HIGH, MEDIUM, or LOW.
-Explain how strongly the available evidence supports the diagnosis.
-
-Be precise, technical, concise, and evidence-driven.
-Avoid generic recommendations and unsupported assumptions.
+Be precise, concise and evidence-driven. Avoid generic advice.
 """
+
+STAGE_LABELS = [("baseline", "Baseline"), ("during_fault", "During Fault"), ("recovery", "Recovery")]
+MAX_ERROR_GROUPS_PER_STAGE = 5
+
+
+# ── Metrics → analyzer input (deterministic) ─────────────────
+
+def _plain(value: Any) -> Any:
+    """Enum → its value; everything else unchanged."""
+    return value.value if isinstance(value, Enum) else value
+
+
+def extract_metrics(result: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the experiment metrics as a JSON-safe dict, or None if unavailable.
+
+    Values are passed through ExperimentMetrics validation so the analyzer sees
+    exactly what the metrics module produced (no re-derivation).
+    """
+    raw = result.get("metrics")
+    if raw is None:
+        return None
+    try:
+        return ExperimentMetrics.model_validate(raw).model_dump(mode="json")
+    except Exception as exc:
+        logger.warning("Experiment metrics are malformed, omitting them: %s", exc)
+        return None
+
+
+def summarize_probe_errors(result: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Group failed probe requests per stage by (method, error_type, status, error)."""
+    summary: dict[str, list[dict[str, Any]]] = {}
+    observations = result.get("observations")
+    if not isinstance(observations, dict):
+        return summary
+    for stage, _ in STAGE_LABELS:
+        groups: dict[tuple, int] = {}
+        cycles = observations.get(stage)
+        for cycle in cycles if isinstance(cycles, list) else []:
+            if not isinstance(cycle, dict):
+                continue
+            if cycle.get("error") and not cycle.get("observations"):
+                key = ("-", "probe_exception", None, str(cycle["error"])[:300])
+                groups[key] = groups.get(key, 0) + 1
+            for req in cycle.get("observations") or []:
+                if isinstance(req, dict) and req.get("success") is False:
+                    key = (req.get("method"), req.get("error_type"),
+                           req.get("status_code"), req.get("error"))
+                    groups[key] = groups.get(key, 0) + 1
+        if groups:
+            ranked = sorted(groups.items(), key=lambda kv: -kv[1])[:MAX_ERROR_GROUPS_PER_STAGE]
+            summary[stage] = [
+                {"method": m, "error_type": t, "status_code": c, "error": e, "count": n}
+                for (m, t, c, e), n in ranked
+            ]
+    return summary
+
+
+def _fmt(value: Any, unit: str = "") -> str:
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "N/A"
+    if isinstance(value, int):
+        return str(value)
+    return f"{value:.2f}{unit}"
+
+
+def format_performance_table(metrics: dict[str, Any] | None) -> str:
+    """Render the Performance Comparison table + comparison lines from metrics."""
+    metrics = metrics or {}
+    rows = [
+        ("Average latency (client)", "average_latency_ms", " ms"),
+        ("P95 latency (client)", "p95_latency_ms", " ms"),
+        ("Maximum latency (client)", "max_latency_ms", " ms"),
+        ("Average application latency", "average_app_latency_ms", " ms"),
+        ("Success rate", "success_rate", "%"),
+        ("Error rate", "error_rate", "%"),
+        ("Total requests", "total_requests", ""),
+        ("Failed requests", "failed_requests", ""),
+    ]
+    lines = [
+        "| Metric | Baseline | During Fault | Recovery |",
+        "|---|---:|---:|---:|",
+    ]
+    for label, field, unit in rows:
+        cells = []
+        for stage, _ in STAGE_LABELS:
+            stage_data = metrics.get(stage) if isinstance(metrics.get(stage), dict) else {}
+            cells.append(_fmt(stage_data.get(field), unit) if stage_data else "N/A")
+        lines.append(f"| {label} | " + " | ".join(cells) + " |")
+
+    recovery_time = metrics.get("recovery_time_seconds")
+    lines += [
+        "",
+        f"- Latency increase during fault: {_fmt(metrics.get('latency_increase_percent'), '%')}",
+        f"- Latency reduction after recovery: {_fmt(metrics.get('latency_reduction_percent'), '%')}",
+        f"- Recovery status: {metrics.get('recovery_status') or 'N/A'}",
+        f"- Recovery time: {_fmt(recovery_time, ' s') if recovery_time is not None else 'N/A'}",
+    ]
+    if not metrics:
+        lines.append("- Metrics were not available for this experiment.")
+    return "\n".join(lines)
 
 
 class RCAReport(BaseModel):
@@ -157,6 +296,10 @@ def generate_rca(
         params_summary.append(f"timeout_ms={experiment.timeout_ms}")
     if experiment.average_size is not None:
         params_summary.append(f"average_size={experiment.average_size}")
+    if experiment.size_variation is not None:
+        params_summary.append(f"size_variation={experiment.size_variation}")
+    if experiment.delay_us is not None:
+        params_summary.append(f"delay_us={experiment.delay_us}")
     params_str = ", ".join(params_summary) if params_summary else "none (full partition)"
 
     exp_description = (
@@ -169,13 +312,19 @@ def generate_rca(
     )
 
     result_description = (
-        f"Observed status: {result.get('status', 'unknown')}\n"
+        f"Observed status: {_plain(result.get('status', 'unknown'))}\n"
         f"Health response: {json.dumps(result.get('health_response', {}), indent=2)}\n"
         f"Inject OK: {result.get('inject_ok', 'N/A')}\n"
         f"Cleanup OK: {result.get('cleanup_ok', 'N/A')}\n"
+        f"Cleanup completed at: {result.get('cleanup_completed_at') or 'N/A'}\n"
         f"Error: {result.get('error', 'none')}\n"
         f"Duration: {result.get('actual_duration_seconds', 0)}s"
     )
+
+    metrics = extract_metrics(result)
+    metrics_json = json.dumps(metrics, indent=2) if metrics is not None else "null"
+    errors_json = json.dumps(summarize_probe_errors(result), indent=2)
+    table = format_performance_table(metrics)
 
     logs_text = "\n\n".join(
         f"=== {svc} ===\n{text}" for svc, text in logs.items()
@@ -185,10 +334,16 @@ def generate_rca(
         logs_text = logs_text[-12000:]
 
     user_msg = (
-        f"## Эксперимент\n{exp_description}\n\n"
-        f"## Результат\n{result_description}\n\n"
-        f"## Логи сервисов (последние строки)\n```\n{logs_text}\n```\n\n"
-        f"Напиши RCA-отчёт."
+        f"## Experiment Configuration\n{exp_description}\n\n"
+        f"## Execution Result and Health Check\n{result_description}\n\n"
+        "## Experiment Metrics (JSON, source of truth; null = not measured)\n"
+        f"```json\n{metrics_json}\n```\n\n"
+        "## Observed Probe Errors (failed requests grouped per stage, with counts)\n"
+        f"```json\n{errors_json}\n```\n\n"
+        "## Performance Comparison Table (reproduce verbatim in section 3)\n"
+        f"{table}\n\n"
+        f"## Service Logs (most recent lines)\n```\n{logs_text}\n```\n\n"
+        "Write the RCA report using the required structure."
     )
 
     response = model.invoke([
@@ -196,7 +351,7 @@ def generate_rca(
         HumanMessage(content=user_msg),
     ])
 
-    return response.content
+    return response.content if isinstance(response.content, str) else str(response.content)
 
 
 # ── Report persistence ────────────────────────────────────────
