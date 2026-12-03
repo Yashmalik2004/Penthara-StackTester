@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from chaos_agent.metrics import ExperimentMetrics
 from chaos_agent.models import ChaosExperiment
+from chaos_agent.resilience import ResilienceAssessment
 
 logger = logging.getLogger("chaos_agent.analyzer")
 
@@ -86,6 +87,17 @@ MANDATORY EVIDENCE RULES:
 13. Label statements as "Observed:" (direct fact from data), "Supported:"
     (conclusion backed by cited evidence) or "Hypothesis:" (needs further
     investigation) in the Root Cause Analysis section.
+14. The RESILIENCE ASSESSMENT is computed deterministically in Python. Explain
+    it; never recalculate the overall or dimension scores, never change the
+    classification, and never call the experiment resilient when the
+    classification says otherwise. A "healthy" health check does not make an
+    experiment resilient.
+15. Do not claim the application failed or became unavailable when the
+    during-fault error rate is 0%; describe slow-but-successful requests as a
+    performance degradation, not an outage.
+16. Recommendations and severity must be consistent with the weakest assessed
+    dimensions (e.g. a low performance score warrants latency-related
+    recommendations even when availability is intact).
 
 Write in professional technical English. Use EXACTLY this Markdown structure:
 
@@ -127,6 +139,15 @@ Practical engineering recommendations relevant to the observed behaviour only.
 Severity: LOW / MEDIUM / HIGH / CRITICAL — with a brief justification.
 Confidence: LOW / MEDIUM / HIGH — with a brief justification.
 
+## 11. Resilience Assessment
+Do NOT write a score table here: the score summary table is inserted
+automatically above your text. Explain, using the provided assessment JSON:
+the overall score and classification (quote them exactly); for each dimension
+(availability, performance, recovery, fault containment) what its score means
+and which evidence produced it, or why it is unavailable; any overrides
+applied; and every warning. Note that the health-check status is reported
+separately from the resilience classification.
+
 Be precise, concise and evidence-driven. Avoid generic advice.
 """
 
@@ -141,6 +162,7 @@ REQUIRED_SECTIONS = [
     "8. Affected Components",
     "9. Recommendations",
     "10. Severity and Confidence",
+    "11. Resilience Assessment",
 ]
 
 STAGE_LABELS = [("baseline", "Baseline"), ("during_fault", "During Fault"), ("recovery", "Recovery")]
@@ -262,6 +284,66 @@ def enforce_performance_table(markdown: str, table: str) -> str:
     return markdown.rstrip() + "\n\n" + section
 
 
+def extract_resilience(result: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the Python-computed resilience assessment as JSON-safe data (or None)."""
+    raw = result.get("resilience_assessment")
+    if raw is None:
+        return None
+    try:
+        return ResilienceAssessment.model_validate(raw).model_dump(mode="json")
+    except Exception as exc:
+        logger.warning("Resilience assessment is malformed, omitting it: %s", exc)
+        return None
+
+
+RESILIENCE_DIMENSIONS = [
+    ("availability", "Availability"),
+    ("performance", "Performance"),
+    ("recovery", "Recovery"),
+    ("containment", "Fault containment"),
+]
+
+
+def format_resilience_section(assessment: dict[str, Any] | None) -> str:
+    """Render the deterministic resilience score summary (no LLM involvement)."""
+    if not assessment:
+        return "_Resilience assessment was not available for this experiment._"
+    dims = assessment.get("dimension_evidence") or {}
+    weights = assessment.get("weights") or {}
+    lines = ["| Dimension | Score | Weight | Status |", "|---|---:|---:|---|"]
+    for key, label in RESILIENCE_DIMENSIONS:
+        d = dims.get(key) or {}
+        if d.get("available"):
+            status = "assessed"
+        else:
+            status = f"unavailable: {d.get('reason_unavailable') or 'n/a'}"
+        weight = weights.get(key)
+        weight_str = f"{weight * 100:.0f}%" if isinstance(weight, (int, float)) else "N/A"
+        lines.append(f"| {label} | {_fmt(assessment.get(f'{key}_score'))} | {weight_str} | {status} |")
+    lines.append(f"| **Overall** | **{_fmt(assessment.get('overall_score'))}** | | |")
+    lines += [
+        "",
+        f"- Classification: **{assessment.get('classification') or 'N/A'}**",
+        f"- Health-check status (reported separately): {assessment.get('health_check_status') or 'N/A'}",
+    ]
+    lines += [f"- Override: {item}" for item in assessment.get("overrides_applied") or []]
+    lines += [f"- Warning: {item}" for item in assessment.get("warnings") or []]
+    return "\n".join(lines)
+
+
+_SECTION11_RE = re.compile(r"^##\s*11\.\s*Resilience Assessment[^\n]*\n", re.MULTILINE)
+
+
+def enforce_resilience_section(markdown: str, summary: str) -> str:
+    """Put the deterministic score summary at the top of section 11 (append section if missing)."""
+    m = _SECTION11_RE.search(markdown)
+    if m:
+        rest = markdown[m.end():].lstrip("\n")
+        return markdown[:m.end()] + "\n" + summary + "\n\n" + rest
+    return (markdown.rstrip() + "\n\n## 11. Resilience Assessment\n\n" + summary
+            + "\n\n_No narrative explanation was generated for this section._\n")
+
+
 def missing_sections(markdown: str) -> list[str]:
     """Required section headings that are absent from the report."""
     return [
@@ -364,6 +446,9 @@ def generate_rca(
     metrics_json = json.dumps(metrics, indent=2) if metrics is not None else "null"
     errors_json = json.dumps(summarize_probe_errors(result), indent=2)
     table = format_performance_table(metrics)
+    resilience = extract_resilience(result)
+    resilience_json = json.dumps(resilience, indent=2) if resilience is not None else "null"
+    resilience_summary = format_resilience_section(resilience)
 
     logs_text = "\n\n".join(
         f"=== {svc} ===\n{text}" for svc, text in logs.items()
@@ -381,6 +466,9 @@ def generate_rca(
         f"```json\n{errors_json}\n```\n\n"
         "## Performance Comparison Table (reproduce verbatim in section 3)\n"
         f"{table}\n\n"
+        "## Resilience Assessment (computed deterministically in Python; explain it, "
+        "do not recalculate scores or change the classification)\n"
+        f"```json\n{resilience_json}\n```\n\n"
         f"## Service Logs (most recent lines)\n```\n{logs_text}\n```\n\n"
         "Write the RCA report using the required structure."
     )
@@ -393,6 +481,7 @@ def generate_rca(
 
     # Guarantee the numbers in the report are the measured ones, not LLM transcriptions.
     markdown = enforce_performance_table(content, table)
+    markdown = enforce_resilience_section(markdown, resilience_summary)
     missing = missing_sections(markdown)
     if missing:
         logger.warning("RCA for %s is missing sections: %s", experiment.experiment_id, missing)
