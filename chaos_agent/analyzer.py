@@ -130,6 +130,19 @@ Confidence: LOW / MEDIUM / HIGH — with a brief justification.
 Be precise, concise and evidence-driven. Avoid generic advice.
 """
 
+REQUIRED_SECTIONS = [
+    "1. Executive Summary",
+    "2. Experiment Configuration",
+    "3. Performance Comparison",
+    "4. Performance Impact",
+    "5. Recovery Analysis",
+    "6. Evidence from Logs and Health Checks",
+    "7. Root Cause Analysis",
+    "8. Affected Components",
+    "9. Recommendations",
+    "10. Severity and Confidence",
+]
+
 STAGE_LABELS = [("baseline", "Baseline"), ("during_fault", "During Fault"), ("recovery", "Recovery")]
 MAX_ERROR_GROUPS_PER_STAGE = 5
 
@@ -229,6 +242,32 @@ def format_performance_table(metrics: dict[str, Any] | None) -> str:
     if not metrics:
         lines.append("- Metrics were not available for this experiment.")
     return "\n".join(lines)
+
+
+_SECTION3_RE = re.compile(r"^##\s*3\.\s*Performance Comparison[^\n]*\n", re.MULTILINE)
+_NEXT_SECTION_RE = re.compile(r"^##\s", re.MULTILINE)
+
+
+def enforce_performance_table(markdown: str, table: str) -> str:
+    """Replace the body of section 3 with the deterministic table (insert if missing)."""
+    section = f"## 3. Performance Comparison\n\n{table}\n\n"
+    m = _SECTION3_RE.search(markdown)
+    if m:
+        nxt = _NEXT_SECTION_RE.search(markdown, m.end())
+        end = nxt.start() if nxt else len(markdown)
+        return markdown[:m.start()] + section + markdown[end:]
+    nxt = re.search(r"^##\s*4\.", markdown, re.MULTILINE)
+    if nxt:
+        return markdown[:nxt.start()] + section + markdown[nxt.start():]
+    return markdown.rstrip() + "\n\n" + section
+
+
+def missing_sections(markdown: str) -> list[str]:
+    """Required section headings that are absent from the report."""
+    return [
+        title for title in REQUIRED_SECTIONS
+        if not re.search(rf"^##\s*{re.escape(title)}", markdown, re.MULTILINE | re.IGNORECASE)
+    ]
 
 
 class RCAReport(BaseModel):
@@ -350,8 +389,14 @@ def generate_rca(
         SystemMessage(content=RCA_SYSTEM_PROMPT),
         HumanMessage(content=user_msg),
     ])
+    content = response.content if isinstance(response.content, str) else str(response.content)
 
-    return response.content if isinstance(response.content, str) else str(response.content)
+    # Guarantee the numbers in the report are the measured ones, not LLM transcriptions.
+    markdown = enforce_performance_table(content, table)
+    missing = missing_sections(markdown)
+    if missing:
+        logger.warning("RCA for %s is missing sections: %s", experiment.experiment_id, missing)
+    return markdown
 
 
 # ── Report persistence ────────────────────────────────────────
@@ -412,4 +457,5 @@ def analyze_experiment(
         "experiment_id": experiment.experiment_id,
         "rca_markdown": rca_markdown,
         "report_path": str(report_path),
+        "missing_sections": missing_sections(rca_markdown),
     }
