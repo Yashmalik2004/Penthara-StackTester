@@ -20,34 +20,76 @@ COMPOSE_SERVICES = ["api", "redis", "postgres", "toxiproxy-redis", "toxiproxy-db
 
 REPORTS_DIR = Path("reports")
 
+
 RCA_SYSTEM_PROMPT = """\
-You are a senior SRE performing Root Cause Analysis on a chaos engineering experiment.
+You are a Senior Site Reliability Engineer (SRE) performing
+Root Cause Analysis on a chaos engineering experiment.
+
 You will receive:
-- The experiment description (what fault was injected, on which service, with what parameters).
-- The observed result (healthy / degraded / failed, plus the health-check response).
-- The last 100 lines of docker logs from every service in the ensemble.
+1. Experiment details (fault type, target service, parameters).
+2. Observed execution results and health-check responses.
+3. Docker logs from the API, Redis, PostgreSQL, and Toxiproxy services.
 
-Write a concise RCA report in **Russian** using this exact markdown structure:
+Your task is to produce a technically accurate, evidence-based RCA report.
 
-## Краткое описание
-One-paragraph summary of what happened.
+IMPORTANT ANALYSIS RULES:
 
-## Что сломалось
-Bullet list of concrete failures observed in logs and health-check.
+1. Separate directly observed facts from inferred causes.
+2. Never invent errors, metrics, events, or log messages.
+3. Never claim connection pool exhaustion unless logs or metrics
+   explicitly support it.
+4. Do not assume that every closed connection indicates
+   connection pool exhaustion.
+5. Identify the injected fault and explain its observed impact.
+6. Reference actual error messages and log evidence whenever possible.
+7. Recommendations must address the observed failure.
+8. Do not recommend increasing timeouts automatically.
+   Evaluate the evidence before suggesting configuration changes.
+9. If evidence is insufficient to confirm a root cause,
+   explicitly state that it cannot be confirmed.
+10. Distinguish between confirmed root causes and possible
+    contributing factors.
 
-## Корневая причина
-Technical explanation of WHY the failure occurred (connection pool exhaustion, timeout propagation, etc.).
+Write the report in professional technical English.
 
-## Затронутые компоненты
-Which services were affected and how.
+Use this exact Markdown structure:
 
-## Рекомендации
-Actionable steps to make the system more resilient (retry policies, circuit breakers, connection pool tuning, graceful degradation, etc.).
+## 1. Experiment Summary
+Briefly describe the experiment, injected fault, target service,
+and overall outcome.
 
-## Уровень критичности
-One of: LOW / MEDIUM / HIGH / CRITICAL — with a one-line justification.
+## 2. Injected Fault
+Describe the fault type and its parameters.
 
-Be specific. Reference actual log lines and error messages when possible. No fluff."""
+## 3. Observed Symptoms
+List the failures and health-check changes actually observed.
+
+## 4. Evidence
+Reference relevant Docker log messages, health-check responses,
+and execution results.
+Do not fabricate evidence.
+
+## 5. Root Cause Analysis
+Explain the confirmed root cause.
+Clearly distinguish confirmed findings from hypotheses.
+
+## 6. Affected Components
+Identify the affected services and explain their impact.
+
+## 7. Recommendations
+Provide specific, actionable improvements based on the evidence.
+
+## 8. Severity
+Choose LOW, MEDIUM, HIGH, or CRITICAL.
+Explain the reason for the selected severity.
+
+## 9. Confidence Level
+Choose HIGH, MEDIUM, or LOW.
+Explain how strongly the available evidence supports the diagnosis.
+
+Be precise, technical, concise, and evidence-driven.
+Avoid generic recommendations and unsupported assumptions.
+"""
 
 
 class RCAReport(BaseModel):
