@@ -1,0 +1,51 @@
+# ── Mode 1: Planner-driven (LLM generates experiments from docker-compose) ──
+apiVersion: chaos.agent.io/v1alpha1
+kind: ChaosExperiment
+metadata:
+  name: full-chaos-run
+  namespace: default
+spec:
+  composeConfigMapRef: my-compose-config
+  proxyApiMap:
+    redis: "http://toxiproxy-redis:8474"
+    postgres: "http://toxiproxy-db:8474"
+  healthcheckUrl: "http://api:8000/health"
+  modelName: gpt-4o-mini
+  dryRun: false
+  targetNamespace: default
+  targetPodSelector:
+    app: chaos-test-api
+---
+# ── Mode 2: Inline experiments (skip planner, execute directly) ──
+apiVersion: chaos.agent.io/v1alpha1
+kind: ChaosExperiment
+metadata:
+  name: redis-latency-test
+  namespace: default
+spec:
+  experiments:
+    - experimentId: exp-redis-latency-01
+      targetService: redis
+      faultType: latency
+      durationSeconds: 30
+      rationale: "Test API resilience under Redis latency"
+      expectedImpact: "Increased response times, possible circuit breaker activation"
+      riskLevel: medium
+      rollback: "Remove latency toxic from redis proxy"
+      latencyMs: 500
+      jitterMs: 100
+    - experimentId: exp-postgres-partition-01
+      targetService: postgres
+      faultType: partition
+      durationSeconds: 15
+      rationale: "Simulate full database network partition"
+      expectedImpact: "DB endpoints return 503, health degrades to degraded/failed"
+      riskLevel: high
+      rollback: "Re-enable postgres proxy"
+  proxyApiMap:
+    redis: "http://toxiproxy-redis:8474"
+    postgres: "http://toxiproxy-db:8474"
+  healthcheckUrl: "http://api:8000/health"
+  targetNamespace: default
+  targetPodSelector:
+    app: chaos-test-api

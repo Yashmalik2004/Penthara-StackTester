@@ -1,0 +1,14 @@
+apiVersion: v2
+name: chaos-operator
+description: Kubernetes operator for automated chaos engineering experiments via toxiproxy
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - chaos-engineering
+  - operator
+  - toxiproxy
+  - resilience
+home: https://github.com/chaos-agent/chaos-operator
+maintainers:
+  - name: chaos-agent

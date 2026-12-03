@@ -1,0 +1,10 @@
+kopf>=1.37,<2.0
+kubernetes>=29.0,<31.0
+prometheus_client>=0.21,<1.0
+httpx>=0.28
+pyyaml>=6.0
+pydantic>=2.0
+langgraph>=0.2
+langchain-core>=0.3
+langchain-openai>=0.2
+tenacity>=9.0

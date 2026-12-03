@@ -1,0 +1,178 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: chaosexperiments.chaos.agent.io
+spec:
+  group: chaos.agent.io
+  names:
+    kind: ChaosExperiment
+    listKind: ChaosExperimentList
+    plural: chaosexperiments
+    singular: chaosexperiment
+    shortNames:
+      - chex
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Overall
+          type: string
+          jsonPath: .status.overallStatus
+        - name: Experiments
+          type: integer
+          jsonPath: .status.totalExperiments
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                # ── Mode 1: Planner-driven (provide compose YAML via ConfigMap) ──
+                composeConfigMapRef:
+                  type: string
+                  description: >
+                    Name of a ConfigMap in the same namespace containing a
+                    'docker-compose.yml' key. When set, the operator runs the
+                    PlannerAgent to generate experiments automatically.
+
+                # ── Mode 2: Direct experiments (skip planner) ──
+                experiments:
+                  type: array
+                  description: >
+                    Inline list of experiments. If provided, the Planner is
+                    skipped and the Executor runs these directly.
+                  items:
+                    type: object
+                    required:
+                      - experimentId
+                      - targetService
+                      - faultType
+                      - rationale
+                      - expectedImpact
+                      - riskLevel
+                      - rollback
+                    properties:
+                      experimentId:
+                        type: string
+                      targetService:
+                        type: string
+                        description: Toxiproxy proxy name, e.g. 'redis'
+                      faultType:
+                        type: string
+                        enum: [latency, partition, bandwidth, timeout, slicer]
+                      durationSeconds:
+                        type: integer
+                        default: 30
+                      rationale:
+                        type: string
+                      expectedImpact:
+                        type: string
+                      riskLevel:
+                        type: string
+                        enum: [low, medium, high]
+                      rollback:
+                        type: string
+                      latencyMs:
+                        type: integer
+                      jitterMs:
+                        type: integer
+                      rateKb:
+                        type: integer
+                      timeoutMs:
+                        type: integer
+                      averageSize:
+                        type: integer
+                      sizeVariation:
+                        type: integer
+                      delayUs:
+                        type: integer
+
+                # ── Common configuration ──
+                proxyApiMap:
+                  type: object
+                  description: >
+                    Map of toxiproxy proxy name → toxiproxy API base URL.
+                    Example: {"redis": "http://toxiproxy-redis:8474"}
+                  additionalProperties:
+                    type: string
+                healthcheckUrl:
+                  type: string
+                  description: URL the executor hits to assess service health after fault injection.
+                modelName:
+                  type: string
+                  default: gpt-4o-mini
+                  description: LLM model name for PlannerAgent and AnalyzerAgent.
+                dryRun:
+                  type: boolean
+                  default: false
+                  description: If true, only run the Planner — do not execute experiments.
+                targetNamespace:
+                  type: string
+                  description: >
+                    Namespace where target pods run (for log collection).
+                    Defaults to the CR's own namespace.
+                targetPodSelector:
+                  type: object
+                  description: >
+                    Label selector to find target pods for log collection.
+                    Example: {"app": "chaos-test-api"}
+                  additionalProperties:
+                    type: string
+              oneOf:
+                - required: [composeConfigMapRef, proxyApiMap, healthcheckUrl]
+                - required: [experiments, proxyApiMap, healthcheckUrl]
+
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                  enum: [Pending, Planning, Executing, Analyzing, Completed, Failed]
+                plan:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                  description: Generated ChaosPlan (from Planner or constructed from inline experiments).
+                results:
+                  type: array
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                  description: Per-experiment execution results.
+                overallStatus:
+                  type: string
+                totalExperiments:
+                  type: integer
+                startedAt:
+                  type: string
+                  format: date-time
+                completedAt:
+                  type: string
+                  format: date-time
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                        enum: ["True", "False", "Unknown"]
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      reason:
+                        type: string
+                      message:
+                        type: string

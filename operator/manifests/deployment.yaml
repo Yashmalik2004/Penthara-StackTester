@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chaos-operator
+  namespace: chaos-system
+  labels:
+    app: chaos-operator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: chaos-operator
+  template:
+    metadata:
+      labels:
+        app: chaos-operator
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: chaos-operator
+      containers:
+        - name: operator
+          image: chaos-operator:latest
+          imagePullPolicy: IfNotPresent
+          command: ["kopf", "run", "/app/operator.py", "--verbose"]
+          ports:
+            - name: metrics
+              containerPort: 8000
+              protocol: TCP
+          env:
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: chaos-operator-secrets
+                  key: openai-api-key
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: chaos-operator-metrics
+  namespace: chaos-system
+  labels:
+    app: chaos-operator
+spec:
+  selector:
+    app: chaos-operator
+  ports:
+    - name: metrics
+      port: 8000
+      targetPort: metrics
+      protocol: TCP

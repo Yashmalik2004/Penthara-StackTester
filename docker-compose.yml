@@ -1,0 +1,73 @@
+version: "3.9"
+
+x-toxiproxy-image: &toxiproxy-image
+  image: ghcr.io/shopify/toxiproxy:2.9.0
+
+services:
+  # ── Data Stores ────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: chaos
+      POSTGRES_PASSWORD: chaos
+      POSTGRES_DB: chaosdb
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U chaos -d chaosdb" ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ── Toxiproxy Sidecars ────────────────────────────────────
+  toxiproxy-redis:
+    <<: *toxiproxy-image
+    volumes:
+      - ./toxiproxy/redis.json:/config/toxiproxy.json:ro
+    command: [ "-host=0.0.0.0", "-config=/config/toxiproxy.json" ]
+    ports:
+      - "8474:8474" # toxiproxy API
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  toxiproxy-db:
+    <<: *toxiproxy-image
+    volumes:
+      - ./toxiproxy/db.json:/config/toxiproxy.json:ro
+    command: [ "-host=0.0.0.0", "-config=/config/toxiproxy.json" ]
+    ports:
+      - "8475:8474" # toxiproxy API (different host port)
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ── API Service ───────────────────────────────────────────
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    environment:
+      REDIS_HOST: toxiproxy-redis
+      REDIS_PORT: "16379"
+      DB_HOST: toxiproxy-db
+      DB_PORT: "15432"
+      DB_USER: chaos
+      DB_PASSWORD: chaos
+      DB_NAME: chaosdb
+    ports:
+      - "8080:8000"
+    depends_on:
+      - toxiproxy-redis
+      - toxiproxy-db
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" ]
+      interval: 10s
+      timeout: 5s
+      retries: 3

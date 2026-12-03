@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.env
+.venv/
+dist/
+*.egg-info/
+.mypy_cache/
+.pytest_cache/
+.vscode/
+.idea/
+reports/
+execution_report.json
+chaos_plan.json
+*.log
+*.tgz
+.DS_Store
+Thumbs.db

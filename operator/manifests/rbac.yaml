@@ -1,0 +1,47 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: chaos-operator
+  namespace: chaos-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: chaos-operator
+rules:
+  # CRD watch / list / patch
+  - apiGroups: ["chaos.agent.io"]
+    resources: ["chaosexperiments"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: ["chaos.agent.io"]
+    resources: ["chaosexperiments/status"]
+    verbs: ["get", "patch", "update"]
+  # ConfigMap read (for compose files)
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list"]
+  # Pod logs (for K8s-native log collection)
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list"]
+  # Events (kopf posts events)
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  # kopf coordination (leases)
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: chaos-operator
+subjects:
+  - kind: ServiceAccount
+    name: chaos-operator
+    namespace: chaos-system
+roleRef:
+  kind: ClusterRole
+  name: chaos-operator
+  apiGroup: rbac.authorization.k8s.io

@@ -1,0 +1,74 @@
+replicaCount: 1
+
+image:
+  repository: chaos-operator
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# ── Operator settings ─────────────────────────────────────────
+metricsPort: 8000
+logLevel: "--verbose"
+
+# ── OpenAI API key (injected into Secret → env var) ──────────
+# Set via --set openaiApiKey=sk-... or use existingSecret
+openaiApiKey: ""
+existingSecret:
+  # If set, skip creating the Secret and reference this one instead
+  name: ""
+  key: "openai-api-key"
+
+# ── CRD management ───────────────────────────────────────────
+crd:
+  install: true
+
+# ── Resources ────────────────────────────────────────────────
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+# ── Probes ───────────────────────────────────────────────────
+livenessProbe:
+  httpGet:
+    path: /metrics
+    port: metrics
+  initialDelaySeconds: 10
+  periodSeconds: 30
+
+readinessProbe:
+  httpGet:
+    path: /metrics
+    port: metrics
+  initialDelaySeconds: 5
+  periodSeconds: 10
+
+# ── ServiceMonitor (Prometheus Operator) ─────────────────────
+serviceMonitor:
+  enabled: true
+  interval: 30s
+  scrapeTimeout: 10s
+  additionalLabels: {}
+  # e.g. release: kube-prometheus-stack
+
+# ── Scheduling ───────────────────────────────────────────────
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# ── ServiceAccount ───────────────────────────────────────────
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+# ── Pod-level settings ───────────────────────────────────────
+podAnnotations: {}
+podSecurityContext: {}
+securityContext: {}
