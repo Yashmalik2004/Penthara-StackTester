@@ -42,7 +42,7 @@ def main() -> None:
             "redis": "http://localhost:8474",
             "postgres": "http://localhost:8475",
         },
-        "healthcheck_url": "http://localhost:8080/health",
+        "healthcheck_url": "http://localhost:8081/health",
         "compose_project_dir": project_dir,
     })
 

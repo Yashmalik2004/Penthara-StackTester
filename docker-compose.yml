@@ -62,7 +62,7 @@ services:
       DB_PASSWORD: chaos
       DB_NAME: chaosdb
     ports:
-      - "8080:8000"
+      - "8081:8000"
     depends_on:
       - toxiproxy-redis
       - toxiproxy-db

@@ -28,7 +28,7 @@ DEFAULT_PROXY_API_MAP: dict[str, str] = {
     "postgres": "http://localhost:8475",
 }
 
-DEFAULT_HEALTHCHECK_URL = "http://localhost:8080/health"
+DEFAULT_HEALTHCHECK_URL = "http://localhost:8081/health"
 
 
 # ── Result models ────────────────────────────────────────────
@@ -37,7 +37,6 @@ class ServiceStatus(str, Enum):
     HEALTHY = "healthy"
     DEGRADED = "degraded"
     FAILED = "failed"
-
 
 class ExperimentResult(BaseModel):
     experiment_id: str
@@ -399,7 +398,7 @@ def build_executor_graph() -> StateGraph:
         result = graph.invoke({
             "plan": <chaos_plan_dict>,
             "proxy_api_map": {"redis": "http://localhost:8474", ...},  # optional
-            "healthcheck_url": "http://localhost:8080/health",         # optional
+            "healthcheck_url": "http://localhost:8081/health",         # optional
         })
     """
     workflow = StateGraph(ExecutorState)
