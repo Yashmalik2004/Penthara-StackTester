@@ -347,4 +347,4 @@ The repository currently contains **134 tests** covering probes, executor stage 
 
 ## 18. Acknowledgements and Licensing
 
-Some components are inherited from work by Daniil Krizhanovskyi and remain covered by the original MIT license. The original copyright and license text are preserved in [`LICENSE`](LICENSE). StackTester additions include the active-probing workflow, three-stage observations, metrics and resilience engines, evidence handling in RCA generation, and their associated tests. This attribution does not claim new authorship over inherited code.
+The original copyright and license text are preserved in [`LICENSE`](LICENSE). StackTester additions include the active-probing workflow, three-stage observations, metrics and resilience engines, evidence handling in RCA generation, and their associated tests. This attribution does not claim new authorship over inherited code.
