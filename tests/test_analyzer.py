@@ -334,3 +334,21 @@ def test_node_analyze_passes_this_experiments_metrics(monkeypatch: pytest.Monkey
     assert captured["result"] is mine
     assert captured["result"]["metrics"]["recovery_status"] == "recovered"
     assert out["analyses"][0]["rca_markdown"] == "ok"
+
+
+# ── Methodology 1.1 additions ────────────────────────────────
+
+def test_prompt_defines_recovery_timeout() -> None:
+    from stacktester.analyzer import RCA_SYSTEM_PROMPT as SYSTEM_PROMPT
+    assert "recovery_timeout" in SYSTEM_PROMPT
+    assert '"recovery_timeout",' in SYSTEM_PROMPT.split("10. Never describe")[1][:80]
+
+
+def test_recovery_window_line_only_for_windowed_results() -> None:
+    from stacktester.analyzer import format_performance_table as build_performance_table
+    legacy = {"baseline": {}, "during_fault": {}, "recovery": {}, "recovery_status": "recovered"}
+    assert "Recovery observation" not in build_performance_table(legacy)
+    windowed = {**legacy, "recovery_window_seconds": 30.0, "recovery_cycles_observed": 9,
+                "recovery_observation_ended": "healthy"}
+    assert ("- Recovery observation: 9 cycle(s) within a 30.00 s window, ended: healthy"
+            in build_performance_table(windowed))
