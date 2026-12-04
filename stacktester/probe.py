@@ -7,6 +7,13 @@ structured observation per HTTP request.
 Probes never raise on network or HTTP failures: every outcome (success, HTTP
 error, connection error, timeout, invalid response) is captured as an
 observation so the executor can keep going.
+
+Deadline: when ``deadline`` (a ``time.monotonic()`` value) is given, each request's
+timeout is capped at the time remaining, and a request that would start after the
+deadline is skipped (the cycle is marked ``truncated``). A request whose *capped*
+timeout expired is flagged ``deadline_limited`` — the executor cut it short to
+remove the fault on schedule, so metrics exclude it. ``deadline=None`` keeps the
+original behaviour exactly.
 """
 from __future__ import annotations
 
@@ -31,6 +38,7 @@ PROBE_ENDPOINTS: dict[str, str] = {
 DEFAULT_API_BASE_URL = "http://localhost:8081"
 DEFAULT_PROBE_TIMEOUT_SECONDS = 10.0
 PROBE_KEY_PREFIX = "chaosprobe"
+MIN_REQUEST_SECONDS = 0.05  # below this much remaining time a request is skipped
 _MAX_ERROR_LEN = 300
 
 
@@ -53,6 +61,10 @@ class ProbeObservation(BaseModel):
     )
     error: str | None = None
     timestamp: str
+    deadline_limited: bool = Field(
+        default=False,
+        description="Timed out only because its timeout was capped at the fault deadline",
+    )
 
 
 class ProbeResult(BaseModel):
@@ -61,6 +73,10 @@ class ProbeResult(BaseModel):
     key: str
     success: bool
     observations: list[ProbeObservation]
+    truncated: bool = Field(
+        default=False, description="A request was skipped because the deadline had passed",
+    )
+    payload_bytes: int | None = Field(default=None, description="Size of the PUT value, if padded")
 
 
 def make_probe_key(experiment_id: str) -> str:
@@ -94,6 +110,7 @@ def _send(
     key: str,
     params: dict[str, str] | None = None,
     expected_value: str | None = None,
+    request_timeout: float | None = None,
 ) -> ProbeObservation:
     """Perform one request and convert every outcome into a ProbeObservation."""
     timestamp = datetime.now(timezone.utc).isoformat()
@@ -104,12 +121,16 @@ def _send(
     def elapsed() -> float:
         return round((time.perf_counter() - t0) * 1000, 2)
 
+    kwargs: dict[str, Any] = {"params": params}
+    if request_timeout is not None:
+        kwargs["timeout"] = request_timeout
     try:
-        response = client.request(method, url, params=params)
+        response = client.request(method, url, **kwargs)
     except httpx.TimeoutException as exc:
         return ProbeObservation(**base, success=False, response_time_ms=elapsed(),
                                 error_type="timeout",
-                                error=_truncate(f"{type(exc).__name__}: {exc}"))
+                                error=_truncate(f"{type(exc).__name__}: {exc}"),
+                                deadline_limited=request_timeout is not None)
     except httpx.TransportError as exc:  # ConnectError, RemoteProtocolError, ...
         return ProbeObservation(**base, success=False, response_time_ms=elapsed(),
                                 error_type="connection_error",
@@ -159,6 +180,8 @@ def probe_service(
     *,
     timeout: float = DEFAULT_PROBE_TIMEOUT_SECONDS,
     client: httpx.Client | None = None,
+    deadline: float | None = None,
+    payload_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Probe an API-backed service with a PUT followed by a GET on ``key``.
 
@@ -168,6 +191,10 @@ def probe_service(
         key: Unique, experiment-specific key (see :func:`make_probe_key`).
         timeout: Per-request timeout in seconds.
         client: Optional pre-built httpx.Client (mainly for tests).
+        deadline: Optional ``time.monotonic()`` instant; request timeouts are capped
+            to the remaining time and requests are skipped once it has passed.
+        payload_bytes: Optional size of the PUT value (padded), e.g. to make
+            bandwidth limits observable. ``None`` keeps the short default value.
 
     Returns:
         A JSON-serializable dict matching :class:`ProbeResult`.
@@ -185,18 +212,37 @@ def probe_service(
     endpoint = f"{prefix}/{quote(key, safe='')}"
     url = api_base_url.rstrip("/") + endpoint
     value = f"probe-{uuid.uuid4().hex[:8]}"
+    if payload_bytes is not None and payload_bytes > len(value):
+        value = value + "-" + "x" * (payload_bytes - len(value) - 1)
     common = dict(target_service=target_service, endpoint=endpoint, key=key)
 
+    def request_timeout() -> tuple[bool, float | None]:
+        """(skip, capped timeout or None when the default applies)."""
+        if deadline is None:
+            return False, None
+        remaining = deadline - time.monotonic()
+        if remaining < MIN_REQUEST_SECONDS:
+            return True, None
+        return False, (remaining if remaining < timeout else None)
+
+    observations: list[ProbeObservation] = []
+    truncated = False
     owns_client = client is None
     http = client or httpx.Client(timeout=timeout)
     try:
-        put_obs = _send(http, "PUT", url, params={"value": value}, **common)
-        get_obs = _send(http, "GET", url, expected_value=value, **common)
+        for method, kwargs in (("PUT", {"params": {"value": value}}),
+                               ("GET", {"expected_value": value})):
+            skip, capped = request_timeout()
+            if skip:
+                truncated = True
+                logger.info("probe %s %s skipped: fault deadline reached", target_service, method)
+                break
+            observations.append(_send(http, method, url, request_timeout=capped,
+                                      **kwargs, **common))
     finally:
         if owns_client:
             http.close()
 
-    observations = [put_obs, get_obs]
     for obs in observations:
         if obs.success:
             logger.info(
@@ -214,7 +260,9 @@ def probe_service(
     result = ProbeResult(
         target_service=target_service,
         key=key,
-        success=all(o.success for o in observations),
+        success=bool(observations) and not truncated and all(o.success for o in observations),
         observations=observations,
+        truncated=truncated,
+        payload_bytes=len(value) if payload_bytes is not None else None,
     )
     return result.model_dump(mode="json")

@@ -129,3 +129,74 @@ def test_probe_keys_are_unique_and_prefixed() -> None:
     for k in keys:
         assert k.startswith("chaosprobe-exp-redis-latency-")
         assert "/" not in k and " " not in k
+
+
+# ── Deadline & payload ───────────────────────────────────────
+
+def test_no_deadline_behaves_as_before() -> None:
+    calls: list[httpx.Request] = []
+    r = probe_service(BASE, "redis", make_probe_key("e"), client=_client(_fake_api(calls)))
+    assert [c.method for c in calls] == ["PUT", "GET"]
+    assert r["truncated"] is False and r["payload_bytes"] is None
+    assert all(o["deadline_limited"] is False for o in r["observations"])
+
+
+def test_expired_deadline_skips_requests() -> None:
+    import time
+    calls: list[httpx.Request] = []
+    r = probe_service(BASE, "redis", make_probe_key("e"), client=_client(_fake_api(calls)),
+                      deadline=time.monotonic() - 1)
+    assert calls == [] and r["observations"] == []
+    assert r["truncated"] is True and r["success"] is False
+
+
+def test_get_skipped_when_deadline_passes_after_put(monkeypatch: pytest.MonkeyPatch) -> None:
+    import stacktester.probe as probe_mod
+    now = [100.0]
+    monkeypatch.setattr(probe_mod.time, "monotonic", lambda: now[0])
+    calls: list[httpx.Request] = []
+    inner = _fake_api(calls)
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        now[0] += 5.0  # the PUT consumes the remaining time
+        return inner(request)
+
+    r = probe_service(BASE, "redis", make_probe_key("e"), client=_client(slow), deadline=103.0)
+    assert [c.method for c in calls] == ["PUT"]
+    assert r["truncated"] is True and len(r["observations"]) == 1
+
+
+def test_capped_timeout_is_flagged_deadline_limited(monkeypatch: pytest.MonkeyPatch) -> None:
+    import stacktester.probe as probe_mod
+    monkeypatch.setattr(probe_mod.time, "monotonic", lambda: 100.0)
+    seen: list[object] = []
+
+    def hang(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions.get("timeout"))
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    r = probe_service(BASE, "postgres", make_probe_key("e"), client=_client(hang),
+                      deadline=102.5, timeout=10.0)
+    assert all(o["error_type"] == "timeout" and o["deadline_limited"] for o in r["observations"])
+    assert seen and seen[0]["read"] == pytest.approx(2.5)
+
+
+def test_uncapped_timeout_is_not_deadline_limited(monkeypatch: pytest.MonkeyPatch) -> None:
+    import stacktester.probe as probe_mod
+    monkeypatch.setattr(probe_mod.time, "monotonic", lambda: 100.0)
+
+    def hang(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    r = probe_service(BASE, "postgres", make_probe_key("e"), client=_client(hang),
+                      deadline=200.0, timeout=10.0)
+    assert all(o["deadline_limited"] is False for o in r["observations"])
+
+
+def test_payload_bytes_pads_value_and_round_trips() -> None:
+    calls: list[httpx.Request] = []
+    r = probe_service(BASE, "redis", make_probe_key("e"), client=_client(_fake_api(calls)),
+                      payload_bytes=4096)
+    assert len(calls[0].url.params["value"]) == 4096
+    assert r["payload_bytes"] == 4096
+    assert r["observations"][1]["value_matches"] is True
