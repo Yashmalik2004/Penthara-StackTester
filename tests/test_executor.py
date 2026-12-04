@@ -651,6 +651,13 @@ def test_final_sweep_reports_unreachable_instance(h: Harness) -> None:
     assert audit["clean"] is False and audit["instances"][0]["reachable"] is False
 
 
+def test_final_cleanup_defaults_none_partitioned_proxies(h: Harness) -> None:
+    audit = executor.node_final_cleanup({
+        "proxy_api_map": {"redis": "http://t1"}, "partitioned_proxies": None,
+    })["cleanup_audit"]
+    assert audit["clean"] is True and audit["fixed"] == []
+
+
 # ── Bandwidth payload ────────────────────────────────────────
 
 def test_bandwidth_experiments_use_padded_payload_in_all_stages(h: Harness) -> None:
@@ -682,3 +689,55 @@ def test_graph_runs_cooldown_and_final_sweep(h: Harness, monkeypatch: pytest.Mon
     assert 0 < second["baseline_health"]["cooldown_waited_seconds"] <= 20
     assert out["report"]["cleanup_audit"]["clean"] is True
     assert [i["url"] for i in out["report"]["cleanup_audit"]["instances"]] == ["http://t1", "http://t2"]
+
+
+@pytest.mark.parametrize("state,expected", [
+    ({}, 20.0), ({"setting": None}, 20.0), ({"setting": 0}, 0), ({"setting": 7}, 7),
+])
+def test_state_value_or_default_only_replaces_missing_or_none(
+    state: dict[str, Any], expected: float,
+) -> None:
+    assert executor._state_value_or_default(state, "setting", 20.0) == expected
+
+
+def test_none_executor_settings_use_defaults(h: Harness) -> None:
+    h.readiness = [(ServiceStatus.DEGRADED, {"status": "degraded"})] * 50
+    exp = {**_experiment("bandwidth", duration=0), "rate_kb": 10}
+    result = executor.node_execute_experiment({
+        "experiments": [exp], "current_index": 0, "results": [], "api_base_url": API,
+        "last_cleanup_monotonic": h.clock.now - 5,
+        "cooldown_seconds": None, "preflight_timeout_seconds": None,
+        "bandwidth_probe_payload_bytes": None, "recovery_window_seconds": None,
+        "recovery_confirm_cycles": None, "recovery_probe_interval_seconds": None,
+    })["results"][0]
+
+    assert result["baseline_health"]["cooldown_waited_seconds"] == 15
+    assert result["baseline_health"]["readiness_wait_seconds"] == 30
+    assert "not ready after 30s" in result["preflight_warning"]
+    assert result["probe_payload_bytes"] == 4096
+    assert all(kw.get("payload_bytes") == 4096 for kw in h.probe_kwargs)
+    assert result["metrics"]["recovery_window_seconds"] == 30
+    assert result["metrics"]["recovery_observation_ended"] == "healthy"
+    assert _recovery_times(h) == [0, 2, 4]
+
+
+def test_explicit_executor_settings_are_preserved(h: Harness) -> None:
+    h.readiness = [(ServiceStatus.DEGRADED, {"status": "degraded"})] * 20
+    h.on_health = lambda: setattr(h, "unhealthy_until", h.clock.now + 1000)
+    exp = {**_experiment("bandwidth", duration=0), "rate_kb": 10}
+    result = executor.node_execute_experiment({
+        "experiments": [exp], "current_index": 0, "results": [], "api_base_url": API,
+        "last_cleanup_monotonic": h.clock.now - 5,
+        "cooldown_seconds": 0, "preflight_timeout_seconds": 4,
+        "bandwidth_probe_payload_bytes": 2048, "recovery_window_seconds": 8,
+        "recovery_confirm_cycles": 2, "recovery_probe_interval_seconds": 1,
+    })["results"][0]
+
+    assert result["baseline_health"]["cooldown_waited_seconds"] == 0
+    assert result["baseline_health"]["readiness_wait_seconds"] == 4
+    assert "not ready after 4s" in result["preflight_warning"]
+    assert result["probe_payload_bytes"] == 2048
+    assert all(kw.get("payload_bytes") == 2048 for kw in h.probe_kwargs)
+    assert result["metrics"]["recovery_window_seconds"] == 8
+    assert result["metrics"]["recovery_cycles_observed"] == 8
+    assert _recovery_times(h) == list(range(8))

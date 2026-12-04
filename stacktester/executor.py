@@ -322,6 +322,11 @@ def _safe_probe(
         }
 
 
+def _state_value_or_default(state: Mapping[str, Any], key: str, default: Any) -> Any:
+    value = state.get(key)
+    return default if value is None else value
+
+
 def _probe_cycles(
     api_base_url: str, target_service: str, key: str, cycles: int,
     payload_bytes: int | None = None,
@@ -768,18 +773,20 @@ def node_execute_experiment(state: ExecutorState) -> ExecutorState:
     baseline_health, preflight_warning = _preflight(
         healthcheck_url,
         last_cleanup_monotonic=state.get("last_cleanup_monotonic"),
-        cooldown_seconds=float(state.get("cooldown_seconds", DEFAULT_COOLDOWN_SECONDS)),
-        timeout_seconds=float(state.get("preflight_timeout_seconds",
-                                        DEFAULT_PREFLIGHT_TIMEOUT_SECONDS)),
+        cooldown_seconds=float(_state_value_or_default(
+            state, "cooldown_seconds", DEFAULT_COOLDOWN_SECONDS)),
+        timeout_seconds=float(_state_value_or_default(
+            state, "preflight_timeout_seconds", DEFAULT_PREFLIGHT_TIMEOUT_SECONDS)),
         base_url=base_url,
         proxy_name=exp.target_service,
     )
 
     payload_bytes: int | None = None
     if exp.fault_type == FaultType.BANDWIDTH:
-        payload_bytes = int(state.get("bandwidth_probe_payload_bytes",
-                                      DEFAULT_BANDWIDTH_PROBE_PAYLOAD_BYTES)) or None
-    recovery_window = float(state.get("recovery_window_seconds", DEFAULT_RECOVERY_WINDOW_SECONDS))
+        payload_bytes = int(_state_value_or_default(
+            state, "bandwidth_probe_payload_bytes", DEFAULT_BANDWIDTH_PROBE_PAYLOAD_BYTES)) or None
+    recovery_window = float(_state_value_or_default(
+        state, "recovery_window_seconds", DEFAULT_RECOVERY_WINDOW_SECONDS))
 
     started_at = datetime.now(timezone.utc).isoformat()
     t0 = time.monotonic()
@@ -859,10 +866,10 @@ def node_execute_experiment(state: ExecutorState) -> ExecutorState:
             api_base_url, exp.target_service, probe_key,
             calculate_stage_metrics(observations.baseline).average_latency_ms,
             window_seconds=recovery_window,
-            confirm_cycles=int(state.get("recovery_confirm_cycles",
-                                         DEFAULT_RECOVERY_CONFIRM_CYCLES)),
-            interval_seconds=float(state.get("recovery_probe_interval_seconds",
-                                             DEFAULT_RECOVERY_PROBE_INTERVAL_SECONDS)),
+            confirm_cycles=int(_state_value_or_default(
+                state, "recovery_confirm_cycles", DEFAULT_RECOVERY_CONFIRM_CYCLES)),
+            interval_seconds=float(_state_value_or_default(
+                state, "recovery_probe_interval_seconds", DEFAULT_RECOVERY_PROBE_INTERVAL_SECONDS)),
             payload_bytes=payload_bytes,
         )
     elif probe_key:
@@ -921,8 +928,8 @@ def node_execute_experiment(state: ExecutorState) -> ExecutorState:
     if inject_ok:  # only a real fault needs a cooldown before the next experiment
         update["last_cleanup_monotonic"] = cleanup_monotonic
     if is_partition and inject_ok:
-        update["partitioned_proxies"] = [*state.get("partitioned_proxies", []),
-                                         [base_url, exp.target_service]]
+        partitioned_proxies = _state_value_or_default(state, "partitioned_proxies", [])
+        update["partitioned_proxies"] = [*partitioned_proxies, [base_url, exp.target_service]]
     return update
 
 
@@ -967,9 +974,10 @@ def node_analyze(state: ExecutorState) -> ExecutorState:
 def node_final_cleanup(state: ExecutorState) -> ExecutorState:
     """Last-resort sweep: no StackTester toxics left, partitioned proxies re-enabled."""
     logger.info("node: final_cleanup (verifying all Toxiproxy instances)")
+    partitioned_proxies = _state_value_or_default(state, "partitioned_proxies", [])
     audit = _sweep_instances(
         state.get("proxy_api_map", DEFAULT_PROXY_API_MAP),
-        {(u, n) for u, n in state.get("partitioned_proxies", [])},
+        {(u, n) for u, n in partitioned_proxies},
     )
     for w in audit["warnings"]:
         logger.warning("final sweep: %s", w)
