@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, ui-monospace, monospace;
+
+  /* Surfaces: deep navy / charcoal */
+  --color-canvas: #0a0f1c;
+  --color-panel: #0f1626;
+  --color-panel-2: #141c2f;
+  --color-panel-3: #1a2339;
+  --color-line: #222c43;
+  --color-line-strong: #2e3a56;
+
+  /* Text */
+  --color-ink: #e5e9f2;
+  --color-ink-2: #a5aec2;
+  --color-ink-3: #727c93;
+
+  /* Restrained accent (cyan/blue) */
+  --color-accent: #4cb3e6;
+  --color-accent-strong: #2f95cc;
+  --color-accent-soft: #4cb3e61f;
+
+  /* Status (reserved; always paired with icon + label) */
+  --color-good: #22b348;
+  --color-warn: #fbb315;
+  --color-serious: #f18a59;
+  --color-critical: #e5484d;
+
+  /* Single-series chart hue */
+  --color-series: #338ced;
+}
+
+@layer base {
+  html, body, #root { height: 100%; }
+  body {
+    @apply bg-canvas text-ink font-sans antialiased;
+    font-feature-settings: "cv11", "ss01", "tnum";
+  }
+  ::selection { background: #4cb3e655; }
+  * { scrollbar-color: #2e3a56 transparent; scrollbar-width: thin; }
+  :focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+}
+
+/* Markdown (RCA reports) */
+.prose-rca { @apply text-sm leading-relaxed text-ink-2; }
+.prose-rca h1 { @apply text-lg font-semibold text-ink mb-1; }
+.prose-rca h2 { @apply mt-7 mb-2 border-b border-line pb-1.5 text-[15px] font-semibold text-ink scroll-mt-20; }
+.prose-rca h3 { @apply mt-5 mb-1.5 text-sm font-semibold text-ink; }
+.prose-rca p { @apply my-2.5; }
+.prose-rca ul { @apply my-2.5 list-disc pl-5 space-y-1; }
+.prose-rca ol { @apply my-2.5 list-decimal pl-5 space-y-1; }
+.prose-rca strong { @apply font-semibold text-ink; }
+.prose-rca em { @apply text-ink-3; }
+.prose-rca code { @apply rounded bg-panel-3 px-1 py-0.5 font-mono text-[12.5px] text-ink; }
+.prose-rca pre { @apply my-3 overflow-x-auto rounded-md border border-line bg-canvas p-3; }
+.prose-rca pre code { @apply bg-transparent p-0; }
+.prose-rca table { @apply my-3 w-full border-collapse text-[13px]; }
+.prose-rca th { @apply border-b border-line-strong px-2.5 py-1.5 text-left font-medium text-ink-3; }
+.prose-rca td { @apply border-b border-line px-2.5 py-1.5 tabular-nums text-ink-2; }
+.prose-rca a { @apply text-accent underline underline-offset-2; }
+.prose-rca blockquote { @apply border-l-2 border-line-strong pl-3 text-ink-3; }
