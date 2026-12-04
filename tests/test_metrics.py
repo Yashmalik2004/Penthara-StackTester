@@ -274,10 +274,12 @@ def _run_node(monkeypatch: pytest.MonkeyPatch, handler, inject_error: Exception 
     monkeypatch.setattr(executor, "_remove_toxic", lambda *a: None)
     monkeypatch.setattr(executor, "_check_health",
                         lambda url: (executor.ServiceStatus.HEALTHY, {"status": "healthy"}))
-    monkeypatch.setattr(executor, "probe_service", lambda url, svc, key: real_probe(
+    monkeypatch.setattr(executor, "probe_service", lambda url, svc, key, **kw: real_probe(
         url, svc, key, client=httpx.Client(transport=httpx.MockTransport(handler))))
     return executor.node_execute_experiment({
         "experiments": [_EXP], "current_index": 0, "results": [], "api_base_url": "http://api.test",
+        # real clock: zero-length window → exactly the minimum 3 back-to-back recovery cycles
+        "recovery_window_seconds": 0, "recovery_probe_interval_seconds": 0,
     })["results"][0]
 
 
@@ -296,7 +298,8 @@ def test_metrics_attached_to_experiment_result(monkeypatch: pytest.MonkeyPatch) 
     assert m["baseline"]["success_rate"] == 100.0
     assert m["baseline"]["average_app_latency_ms"] == 1.0
     assert result["cleanup_completed_at"] is not None
-    assert m["recovery_status"] in ("recovered", "not_recovered")
+    assert m["recovery_status"] in ("recovered", "recovery_timeout")
+    assert m["recovery_window_seconds"] == 0 and m["recovery_cycles_observed"] == 3
     if m["recovery_status"] == "recovered":
         assert m["recovery_time_seconds"] >= 0
     json.dumps(result)
@@ -322,3 +325,66 @@ def test_metrics_when_all_probes_fail(monkeypatch: pytest.MonkeyPatch) -> None:
     assert m["baseline"]["error_rate"] == 100.0
     assert m["recovery_status"] == "not_recovered"
     assert m["recovery_time_seconds"] is None
+
+
+# ── Recovery window classification & truncated requests ─────
+
+def test_window_slow_but_successful_is_recovery_timeout() -> None:
+    cycles = [cycle(900, 900, at=1), cycle(800, 800, at=3)]  # all succeed, latency > 1.5×100
+    t, status = calculate_recovery_time(cycles, 100.0, _iso(0), recovery_window_seconds=30)
+    assert (t, status) == (None, RecoveryStatus.RECOVERY_TIMEOUT)
+
+
+def test_window_still_failing_is_not_recovered() -> None:
+    cycles = [cycle(900, 900, at=1), cycle(5, 5, ok=False, at=3)]
+    t, status = calculate_recovery_time(cycles, 100.0, _iso(0), recovery_window_seconds=30)
+    assert (t, status) == (None, RecoveryStatus.NOT_RECOVERED)
+
+
+def test_window_with_healthy_cycle_is_recovered() -> None:
+    cycles = [cycle(5, 5, ok=False, at=1), cycle(50, 50, at=16)]
+    t, status = calculate_recovery_time(cycles, 100.0, _iso(0), recovery_window_seconds=30)
+    assert status == RecoveryStatus.RECOVERED and t == pytest.approx(16.1)
+
+
+def test_without_window_slow_success_keeps_legacy_not_recovered() -> None:
+    cycles = [cycle(900, 900, at=1)]
+    assert calculate_recovery_time(cycles, 100.0, _iso(0))[1] == RecoveryStatus.NOT_RECOVERED
+
+
+def test_is_healthy_recovery_cycle_matches_calculation() -> None:
+    from stacktester.metrics import is_healthy_recovery_cycle
+    assert is_healthy_recovery_cycle(cycle(50, 50), 100.0)
+    assert not is_healthy_recovery_cycle(cycle(200, 200), 100.0)
+    assert not is_healthy_recovery_cycle(cycle(5, 5, get_ok=False), 100.0)
+    assert not is_healthy_recovery_cycle(cycle(5, 5), None)
+
+
+def test_deadline_limited_requests_are_excluded_and_counted() -> None:
+    c = cycle(10, 20)
+    cut = {"success": False, "observations": [
+        req("PUT", 3000, ok=False), {**req("GET", 1500, ok=False), "deadline_limited": True}]}
+    m = calculate_stage_metrics([c, cut])
+    assert m.truncated_requests == 1
+    assert m.total_requests == 3 and m.failed_requests == 1
+    assert m.latency_samples == 3 and m.max_latency_ms == 3000.0
+
+
+def test_window_fields_only_when_windowed() -> None:
+    obs = {"baseline": [cycle(10, 10)], "during_fault": [], "recovery": [cycle(10, 10, at=1)]}
+    legacy = calculate_experiment_metrics(obs, inject_ok=True, cleanup_completed_at=_iso(0))
+    assert legacy.recovery_window_seconds is None and legacy.recovery_cycles_observed is None
+    assert legacy.recovery_observation_ended is None
+    windowed = calculate_experiment_metrics(
+        obs, inject_ok=True, cleanup_completed_at=_iso(0),
+        recovery_window_seconds=30, recovery_observation_ended="healthy")
+    assert windowed.recovery_window_seconds == 30
+    assert windowed.recovery_cycles_observed == 1
+    assert windowed.recovery_observation_ended == "healthy"
+    assert windowed.recovery_status == RecoveryStatus.RECOVERED
+
+
+def test_fully_skipped_truncated_cycle_is_not_malformed() -> None:
+    m = calculate_stage_metrics([cycle(10, 10), {"success": False, "observations": [],
+                                                 "truncated": True}])
+    assert m.malformed_entries == 0 and m.total_requests == 2

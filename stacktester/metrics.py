@@ -26,6 +26,16 @@ Conventions
   rank ``ceil(0.95 * n)`` (1-based). It always returns an observed value; with
   fewer than 20 samples it equals the maximum.
 * **Missing data → None.** Nothing is reported as 0 when it could not be measured.
+* **Deadline-limited requests.** A request flagged ``deadline_limited`` timed out only
+  because the executor shortened its timeout to remove the fault on schedule. It is
+  an artefact of the observation window, not an application outcome, so it is
+  excluded from rates and latency and counted in ``truncated_requests``.
+* **Recovery window.** When the executor observes recovery for a bounded window
+  (``recovery_window_seconds``), a recovery with no healthy cycle is classified from
+  the *last* recovery cycle: still failing requests → ``not_recovered`` (actual
+  recovery failure); all requests succeeding but latency above the threshold →
+  ``recovery_timeout`` (the window ended before latency returned to baseline).
+  Results without a window keep the original ``not_recovered`` meaning.
 """
 from __future__ import annotations
 
@@ -44,6 +54,7 @@ _ROUND = 2
 class RecoveryStatus(str, Enum):
     RECOVERED = "recovered"            # a recovery cycle met the criteria
     NOT_RECOVERED = "not_recovered"    # recovery cycles exist, none met the criteria
+    RECOVERY_TIMEOUT = "recovery_timeout"  # window ended: requests succeed, latency not yet back
     UNDETERMINED = "undetermined"      # not enough data (no baseline, no cleanup time, ...)
     NOT_APPLICABLE = "not_applicable"  # fault injection failed: nothing to recover from
 
@@ -62,6 +73,9 @@ class StageMetrics(BaseModel):
     failed_requests: int = 0
     latency_samples: int = 0
     malformed_entries: int = 0
+    truncated_requests: int = Field(
+        default=0, description="Requests cut short by the fault deadline (excluded above)",
+    )
 
 
 class ExperimentMetrics(BaseModel):
@@ -72,6 +86,12 @@ class ExperimentMetrics(BaseModel):
     latency_reduction_percent: float | None = None
     recovery_time_seconds: float | None = None
     recovery_status: RecoveryStatus = RecoveryStatus.UNDETERMINED
+    # Recovery observation window (absent in results recorded before it existed).
+    recovery_window_seconds: float | None = None
+    recovery_cycles_observed: int | None = None
+    recovery_observation_ended: str | None = Field(
+        default=None, description="'healthy' (confirmed) or 'window_elapsed'",
+    )
 
 
 # ── small helpers ────────────────────────────────────────────
@@ -137,14 +157,22 @@ def calculate_stage_metrics(cycles: Any) -> StageMetrics:
 
     requests: list[Mapping[str, Any]] = []
     malformed = 0
+    truncated = 0
     for cycle in cycles:
         reqs = _cycle_requests(cycle)
         if reqs is None:
+            if isinstance(cycle, Mapping) and cycle.get("truncated") is True \
+                    and cycle.get("observations") == []:
+                continue  # skipped entirely at the deadline: nothing was observed
             malformed += 1
             continue
         raw = cycle["observations"]
         malformed += len(raw) - len(reqs)
-        requests.extend(reqs)
+        for r in reqs:
+            if r.get("deadline_limited") is True:
+                truncated += 1
+            else:
+                requests.append(r)
 
     total = len(requests)
     ok = sum(1 for r in requests if r["success"])
@@ -163,7 +191,48 @@ def calculate_stage_metrics(cycles: Any) -> StageMetrics:
         failed_requests=total - ok,
         latency_samples=len(latencies),
         malformed_entries=malformed,
+        truncated_requests=truncated,
     )
+
+
+def _healthy_cycle_completion(cycle: Any, threshold_ms: float) -> datetime | None:
+    """Completion time of a healthy recovery cycle, or None if the cycle is not healthy."""
+    reqs = _cycle_requests(cycle)
+    if not reqs or len(reqs) != len(cycle["observations"]):
+        return None
+    has_put_and_get = {"PUT", "GET"} <= {r.get("method") for r in reqs}
+    if not has_put_and_get or not all(r["success"] for r in reqs):
+        return None
+    times = [_valid_ms(r.get("response_time_ms")) for r in reqs]
+    starts = [_parse_ts(r.get("timestamp")) for r in reqs]
+    if None in times or None in starts:
+        return None
+    if sum(times) / len(times) > threshold_ms:
+        return None
+    return max(s + timedelta(milliseconds=t) for s, t in zip(starts, times))
+
+
+def is_healthy_recovery_cycle(cycle: Any, baseline_average_ms: float | None) -> bool:
+    """Single definition of a healthy recovery cycle (shared with the executor).
+
+    Healthy: contains a PUT and a GET, every request succeeded with a valid
+    response_time_ms and timestamp, and the mean response time is
+    <= RECOVERY_LATENCY_FACTOR x baseline average.
+    """
+    if baseline_average_ms is None or baseline_average_ms <= 0:
+        return False
+    threshold = RECOVERY_LATENCY_FACTOR * baseline_average_ms
+    return _healthy_cycle_completion(cycle, threshold) is not None
+
+
+def _last_cycle_all_succeeded(cycles: list[Any]) -> bool:
+    for cycle in reversed(cycles):
+        reqs = _cycle_requests(cycle)
+        if reqs is None:
+            continue
+        return bool(reqs) and len(reqs) == len(cycle["observations"]) and all(
+            r["success"] for r in reqs)
+    return False
 
 
 def calculate_recovery_time(
@@ -172,6 +241,7 @@ def calculate_recovery_time(
     cleanup_completed_at: str | None,
     *,
     inject_ok: bool = True,
+    recovery_window_seconds: float | None = None,
 ) -> tuple[float | None, RecoveryStatus]:
     """Seconds from successful cleanup until the first *healthy* recovery cycle completes.
 
@@ -179,6 +249,10 @@ def calculate_recovery_time(
     a valid response_time_ms, and the cycle's mean response time is
     <= RECOVERY_LATENCY_FACTOR x baseline average. A cycle "completes" at
     max(request timestamp + response_time_ms) over its requests.
+
+    When ``recovery_window_seconds`` is given and no cycle is healthy, the status is
+    ``recovery_timeout`` if the last cycle's requests all succeeded (only latency
+    is still elevated), otherwise ``not_recovered``.
     """
     if not inject_ok:
         return None, RecoveryStatus.NOT_APPLICABLE
@@ -190,24 +264,16 @@ def calculate_recovery_time(
 
     threshold = RECOVERY_LATENCY_FACTOR * baseline_average_ms
     for cycle in recovery_cycles:
-        reqs = _cycle_requests(cycle)
-        if not reqs or len(reqs) != len(cycle["observations"]):
+        completed = _healthy_cycle_completion(cycle, threshold)
+        if completed is None:
             continue
-        has_put_and_get = {"PUT", "GET"} <= {r.get("method") for r in reqs}
-        if not has_put_and_get or not all(r["success"] for r in reqs):
-            continue
-        times = [_valid_ms(r.get("response_time_ms")) for r in reqs]
-        starts = [_parse_ts(r.get("timestamp")) for r in reqs]
-        if None in times or None in starts:
-            continue
-        if sum(times) / len(times) > threshold:
-            continue
-        completed = max(s + timedelta(milliseconds=t) for s, t in zip(starts, times))
         elapsed = (completed - cleanup_ts).total_seconds()
         if elapsed < 0:  # inconsistent timestamps: don't invent a value
             continue
         return round(elapsed, 3), RecoveryStatus.RECOVERED
 
+    if recovery_window_seconds is not None and _last_cycle_all_succeeded(recovery_cycles):
+        return None, RecoveryStatus.RECOVERY_TIMEOUT
     return None, RecoveryStatus.NOT_RECOVERED
 
 
@@ -216,6 +282,8 @@ def calculate_experiment_metrics(
     *,
     inject_ok: bool,
     cleanup_completed_at: str | None,
+    recovery_window_seconds: float | None = None,
+    recovery_observation_ended: str | None = None,
 ) -> ExperimentMetrics:
     """Compute per-stage metrics plus baseline/during/recovery comparisons."""
     obs = observations if isinstance(observations, Mapping) else {}
@@ -228,11 +296,18 @@ def calculate_experiment_metrics(
 
     recovery_time, recovery_status = calculate_recovery_time(
         obs.get("recovery", []), base, cleanup_completed_at, inject_ok=inject_ok,
+        recovery_window_seconds=recovery_window_seconds,
     )
+    windowed = recovery_window_seconds is not None
+    rec_cycles = obs.get("recovery")
     return ExperimentMetrics(
         **stages,
         latency_increase_percent=_round(_pct_change(during, base)),
         latency_reduction_percent=_round(reduction),
         recovery_time_seconds=recovery_time,
         recovery_status=recovery_status,
+        recovery_window_seconds=recovery_window_seconds,
+        recovery_cycles_observed=(len(rec_cycles) if windowed and isinstance(rec_cycles, list)
+                                  else None),
+        recovery_observation_ended=recovery_observation_ended if windowed else None,
     )

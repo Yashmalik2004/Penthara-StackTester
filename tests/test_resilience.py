@@ -316,6 +316,7 @@ def _run_node(monkeypatch: pytest.MonkeyPatch, inject_error: Exception | None = 
            "expected_impact": "e", "risk_level": "low", "rollback": "u", "latency_ms": 100}
     return executor.node_execute_experiment({
         "experiments": [exp], "current_index": 0, "results": [], "api_base_url": "http://api.test",
+        "recovery_window_seconds": 0, "recovery_probe_interval_seconds": 0,  # real clock: no waits
     })["results"][0]
 
 
@@ -402,3 +403,78 @@ def test_system_prompt_forbids_recalculation() -> None:
     assert "never recalculate the overall or dimension scores" in p
     assert "never change the classification" in p
     assert "error rate is 0%" in p
+
+
+# ── Methodology 1.1 ──────────────────────────────────────────
+
+def test_methodology_version_is_1_1() -> None:
+    assert assess_resilience(result()).methodology_version == "1.1"
+
+
+def test_recovery_timeout_scores_30_and_caps_resilient() -> None:
+    m = metrics(recovery_status="recovery_timeout", recovery_time=None)
+    m.update(recovery_window_seconds=30.0, recovery_cycles_observed=15,
+             recovery_observation_ended="window_elapsed")
+    a = assess_resilience(result(m))
+    rec = a.dimension_evidence["recovery"]
+    assert a.recovery_score == 30.0 and rec.available
+    assert rec.evidence["recovery_window_seconds"] == 30.0
+    assert rec.evidence["recovery_observation_ended"] == "window_elapsed"
+    # (100*.4 + 100*.3 + 30*.2) / 0.9 = 84.44 → PARTIALLY; the downgrade rule also applies
+    assert a.classification == "PARTIALLY_RESILIENT"
+
+
+def test_recovery_timeout_never_upgrades_to_resilient() -> None:
+    m = metrics(recovery_status="recovery_timeout", recovery_time=None, during_avg=20.5)
+    h = health(postgres="ok")
+    a = assess_resilience(result(m, h))
+    assert a.classification != "RESILIENT"
+
+
+def test_windowed_not_recovered_still_scores_zero() -> None:
+    m = metrics(recovery_status="not_recovered", recovery_time=None)
+    m["recovery_window_seconds"] = 30.0
+    rec = assess_resilience(result(m)).dimension_evidence["recovery"]
+    assert rec.score == 0.0 and any("end of the recovery window" in n for n in rec.notes)
+
+
+def _impacted_metrics() -> dict:
+    return metrics(during_avg=60.0)  # 200% increase → target impact observed
+
+
+def test_pre_existing_impairment_not_attributed_to_fault() -> None:
+    during = health(status="degraded", cb_postgres="open")
+    pre = {"body": health(status="degraded", cb_postgres="open"), "ready": False}
+    r = {**result(_impacted_metrics(), during, status="degraded"), "baseline_health": pre}
+    a = assess_resilience(r)
+    row = a.dimension_evidence["containment"].evidence["unrelated_dependencies"]["postgres"]
+    assert row["pre_existing"] is True and row["impacted"] is False
+    assert a.containment_score == 100
+    assert any("pre-flight" in n for n in a.dimension_evidence["containment"].notes)
+
+
+def test_new_impairment_still_counts_with_clean_baseline_health() -> None:
+    during = health(status="degraded", cb_postgres="open")
+    pre = {"body": health(), "ready": True}
+    r = {**result(_impacted_metrics(), during, status="degraded"), "baseline_health": pre}
+    assert assess_resilience(r).containment_score == 50
+
+
+def test_results_without_new_fields_score_as_before() -> None:
+    during = health(status="degraded", cb_postgres="open")
+    legacy = result(_impacted_metrics(), during, status="degraded")
+    with_none = {**legacy, "baseline_health": None, "preflight_warning": None,
+                 "cleanup_method": None}
+    a, b = assess_resilience(legacy), assess_resilience(with_none)
+    assert a.containment_score == b.containment_score == 50
+    assert a.overall_score == b.overall_score and a.classification == b.classification
+
+
+def test_new_operational_warnings_are_surfaced() -> None:
+    m = metrics()
+    m["during_fault"]["truncated_requests"] = 2
+    r = {**result(m), "preflight_warning": "application not ready", "cleanup_method": "forced"}
+    w = " | ".join(assess_resilience(r).warnings)
+    assert "2 request(s) were cut short" in w
+    assert "Pre-flight: application not ready" in w
+    assert "'forced' escalation" in w

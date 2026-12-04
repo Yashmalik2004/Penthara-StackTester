@@ -28,6 +28,8 @@ Performance (30%) — primary signal: metrics.latency_increase_percent
 
 Recovery (20%) — uses Phase 3 recovery_status / recovery_time_seconds as-is.
     recovered: ≤1s → 100 · ≤5s → 80 · ≤15s → 60 · >15s → 30.
+    recovery_timeout → 30 (requests succeed again but latency had not returned
+    to baseline before the recovery observation window ended; methodology 1.1).
     not_recovered → 0. undetermined / not_applicable → unavailable.
     Cleanup failure → unavailable (the fault may still be active).
 
@@ -37,6 +39,8 @@ Fault containment (10%) — health-check snapshot per dependency.
     check). Otherwise unavailable. Unrelated dependency is "impacted" if its
     check is not "ok" or its circuit breaker is open.
     No unrelated impact → 100 · one impacted → 50 · two or more → 0.
+    (1.1) A dependency already impaired in the pre-flight ``baseline_health``
+    snapshot is marked pre-existing and not counted as impact of this fault.
     Only the target's request path is probed, so a 100 is always reported
     with a limited-evidence note.
 
@@ -51,7 +55,7 @@ CLASSIFICATION (evaluated in this order)
     4. Overrides:
        - during-fault success rate == 0% (complete outage) → NON_RESILIENT.
        - RESILIENT is downgraded to PARTIALLY_RESILIENT when: recovery status
-         is not "recovered" (incl. not_recovered / undetermined), cleanup
+         is not "recovered" (incl. recovery_timeout / not_recovered / undetermined), cleanup
          failed, or the during-fault success rate is below 50%.
 """
 from __future__ import annotations
@@ -65,7 +69,9 @@ from pydantic import BaseModel, Field
 
 # ── CONFIG (single source of truth for weights and thresholds) ──────────────
 
-METHODOLOGY_VERSION = "1.0"
+# 1.1: recovery_timeout status, pre-existing impairment excluded from containment.
+# Results without the new fields score exactly as under 1.0.
+METHODOLOGY_VERSION = "1.1"
 
 WEIGHTS: dict[str, float] = {
     "availability": 0.40,
@@ -92,6 +98,7 @@ P95_WEIGHT = 0.3
 
 # (maximum recovery seconds, score) — first match wins
 RECOVERY_BANDS: list[tuple[float, float]] = [(1, 100), (5, 80), (15, 60), (math.inf, 30)]
+RECOVERY_TIMEOUT_SCORE = 30.0  # same as the slowest recovered band
 
 CONTAINMENT_SCORES = {0: 100.0, 1: 50.0}  # impacted unrelated deps → score; ≥2 → 0
 TARGET_IMPACT_LATENCY_PERCENT = 10.0
@@ -274,7 +281,11 @@ def score_performance(metrics: Mapping[str, Any]) -> DimensionAssessment:
 def score_recovery(metrics: Mapping[str, Any], cleanup_ok: bool) -> DimensionAssessment:
     status = _plain(metrics.get("recovery_status"))
     rtime = _num(metrics.get("recovery_time_seconds"))
-    evidence = {"recovery_status": status, "recovery_time_seconds": rtime, "cleanup_ok": cleanup_ok}
+    evidence: dict[str, Any] = {"recovery_status": status, "recovery_time_seconds": rtime,
+                                "cleanup_ok": cleanup_ok}
+    for key in ("recovery_window_seconds", "recovery_cycles_observed", "recovery_observation_ended"):
+        if metrics.get(key) is not None:
+            evidence[key] = metrics.get(key)
     if not cleanup_ok:
         return _unavailable("recovery",
                             "Fault cleanup failed; the fault may still be active, so recovery "
@@ -285,16 +296,33 @@ def score_recovery(metrics: Mapping[str, Any], cleanup_ok: bool) -> DimensionAss
         return DimensionAssessment(name="recovery", score=_band_max(rtime, RECOVERY_BANDS),
                                    weight=WEIGHTS["recovery"], available=True, evidence=evidence,
                                    notes=["Uses the Phase 3 recovery calculation unchanged."])
+    if status == "recovery_timeout":
+        return DimensionAssessment(
+            name="recovery", score=RECOVERY_TIMEOUT_SCORE, weight=WEIGHTS["recovery"],
+            available=True, evidence=evidence,
+            notes=["Requests succeeded again, but latency had not returned to within the "
+                   "recovery threshold of baseline before the observation window ended."])
     if status == "not_recovered":
+        notes = ["No recovery cycle met the Phase 3 recovery criteria."]
+        if metrics.get("recovery_window_seconds") is not None:
+            notes.append("Requests were still failing at the end of the recovery window.")
         return DimensionAssessment(name="recovery", score=0.0, weight=WEIGHTS["recovery"],
-                                   available=True, evidence=evidence,
-                                   notes=["No recovery cycle met the Phase 3 recovery criteria."])
+                                   available=True, evidence=evidence, notes=notes)
     return _unavailable("recovery", f"Recovery status is '{status or 'missing'}'.", **evidence)
 
 
+def _impaired(checks: Mapping[str, Any], dep: str) -> tuple[bool, str | None]:
+    cb = checks.get(f"cb_{dep}")
+    cb_state = cb.get("state") if isinstance(cb, Mapping) else None
+    return checks.get(dep) != "ok" or cb_state == "open", cb_state
+
+
 def score_containment(metrics: Mapping[str, Any], target: str,
-                      health: Mapping[str, Any]) -> DimensionAssessment:
+                      health: Mapping[str, Any],
+                      baseline_health: Mapping[str, Any] | None = None) -> DimensionAssessment:
     checks = _health_checks(health)
+    pre_body = baseline_health.get("body") if isinstance(baseline_health, Mapping) else None
+    pre_checks = _health_checks(pre_body) if isinstance(pre_body, Mapping) else {}
     deps = [d for d in KNOWN_DEPENDENCIES if d in checks]
     if target not in deps or len(deps) < 2:
         return _unavailable("containment",
@@ -322,18 +350,25 @@ def score_containment(metrics: Mapping[str, Any], target: str,
     for dep in deps:
         if dep == target:
             continue
-        cb = checks.get(f"cb_{dep}")
-        cb_state = cb.get("state") if isinstance(cb, Mapping) else None
-        unrelated[dep] = {
+        impaired, cb_state = _impaired(checks, dep)
+        row: dict[str, Any] = {
             "health_check": checks.get(dep),
             "circuit_breaker_state": cb_state,
-            "impacted": checks.get(dep) != "ok" or cb_state == "open",
+            "impacted": impaired,
         }
+        if impaired and dep in pre_checks and _impaired(pre_checks, dep)[0]:
+            row["impacted"] = False
+            row["pre_existing"] = True
+        unrelated[dep] = row
     impacted = sum(1 for d in unrelated.values() if d["impacted"])
     evidence["unrelated_dependencies"] = unrelated
     score = CONTAINMENT_SCORES.get(impacted, 0.0)
     notes = ["Based on a single health-check snapshot taken during the fault; request paths "
              "through unrelated dependencies were not probed, so containment evidence is limited."]
+    pre_existing = [d for d, row in unrelated.items() if row.get("pre_existing")]
+    if pre_existing:
+        notes.append("Impairment of " + ", ".join(pre_existing) + " was already present in the "
+                     "pre-flight health snapshot, so it is not attributed to this fault.")
     return DimensionAssessment(name="containment", score=score, weight=WEIGHTS["containment"],
                                available=True, evidence=evidence, notes=notes)
 
@@ -357,6 +392,8 @@ def assess_resilience(result: Mapping[str, Any]) -> ResilienceAssessment:
     inject_ok = bool(result.get("inject_ok", False))
     cleanup_ok = bool(result.get("cleanup_ok", False))
     target = str(result.get("target_service", ""))
+    baseline_health = result.get("baseline_health")
+    baseline_health = baseline_health if isinstance(baseline_health, Mapping) else None
     warnings: list[str] = []
 
     if not cleanup_ok:
@@ -380,12 +417,22 @@ def assess_resilience(result: Mapping[str, Any]) -> ResilienceAssessment:
                     for s in ("baseline", "during_fault", "recovery"))
     if malformed:
         warnings.append(f"{malformed} malformed probe entries were excluded from metrics.")
+    truncated = sum((_stage(metrics, s).get("truncated_requests") or 0)
+                    for s in ("baseline", "during_fault", "recovery"))
+    if truncated:
+        warnings.append(f"{truncated} request(s) were cut short at the fault deadline and "
+                        "excluded from metrics.")
+    if result.get("preflight_warning"):
+        warnings.append(f"Pre-flight: {result.get('preflight_warning')}")
+    if cleanup_ok and result.get("cleanup_method") in ("forced", "reset"):
+        warnings.append(f"Cleanup needed '{result.get('cleanup_method')}' escalation; "
+                        "normal toxic removal failed.")
 
     dims = {
         "availability": score_availability(metrics, health_status, health),
         "performance": score_performance(metrics),
         "recovery": score_recovery(metrics, cleanup_ok),
-        "containment": score_containment(metrics, target, health),
+        "containment": score_containment(metrics, target, health, baseline_health),
     }
     for d in dims.values():
         if not d.available:
