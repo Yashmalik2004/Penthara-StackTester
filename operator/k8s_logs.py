@@ -7,7 +7,7 @@ from typing import Any
 from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 
-logger = logging.getLogger("chaos_operator.k8s_logs")
+logger = logging.getLogger("stacktester_operator.k8s_logs")
 
 
 def _get_core_api() -> k8s_client.CoreV1Api:

@@ -23,7 +23,7 @@ import { fmtRelative, fmtSec, fmtTime, humanize } from "@/lib/format";
 import { useApi } from "@/lib/hooks";
 import { extractSection } from "@/lib/markdown";
 import { planActions, shortError } from "@/lib/planStatus";
-import type { ChaosExperiment, Job, PlanListItem, PlanRecord } from "@/lib/types";
+import type { ResilienceTest, Job, PlanListItem, PlanRecord } from "@/lib/types";
 import { useJob } from "@/lib/useJob";
 import { cn } from "@/lib/utils";
 
@@ -39,21 +39,21 @@ export default function Agents() {
     <>
       <PageHeader
         title="AI Agents"
-        description="Two LLM agents. The Chaos Executor between them is deterministic and does not use an LLM."
+        description="Two LLM agents. The Resilience Test Executor between them is deterministic and does not use an LLM."
       />
       <div className="mb-5 grid gap-3 md:grid-cols-2" role="tablist">
         <AgentTab
           active={tab === "planner"}
           onClick={() => setTab("planner")}
           icon={<Workflow className="size-4" />}
-          title="Chaos Planner Agent"
-          text="Analyzes Docker Compose infrastructure and generates chaos experiment plans."
+          title="Resilience Planning Agent"
+          text="Analyzes Docker Compose infrastructure and generates resilience test plans."
         />
         <AgentTab
           active={tab === "analyzer"}
           onClick={() => setTab("analyzer")}
           icon={<FileSearch className="size-4" />}
-          title="Chaos Analyzer Agent"
+          title="Resilience Analysis Agent"
           text="Analyzes completed experiments and generates root cause analysis reports."
         />
       </div>
@@ -163,7 +163,7 @@ function PlannerPanel() {
       setPlannerJobId(r.job.job_id);
       setExecJobId(undefined);
       selectPlan(r.plan.plan_id);
-      toast({ tone: "info", title: "Infrastructure parsed", description: "Planner Agent is generating hypotheses…" });
+      toast({ tone: "info", title: "Infrastructure parsed", description: "Resilience Planning Agent is generating hypotheses…" });
     } catch (e) {
       setSubmitError(e as Error);
     } finally {
@@ -250,7 +250,7 @@ function PlannerPanel() {
   };
 
   const execRunning = execJob.job?.status === "running" || execJob.job?.status === "queued";
-  const cp = p?.chaos_plan;
+  const cp = p?.test_plan;
   const generating = p?.status === "generating" || plannerJob.job?.status === "running";
 
   return (
@@ -381,7 +381,7 @@ function PlannerPanel() {
 
       {plannerJob.job && plannerJob.job.status !== "completed" ? (
         <Card>
-          <CardHeader title="Planner Agent run" description={plannerJob.job.job_id} />
+          <CardHeader title="Resilience Planning Agent run" description={plannerJob.job.job_id} />
           <CardBody><JobMonitor job={plannerJob.job} showLogs /></CardBody>
         </Card>
       ) : null}
@@ -432,7 +432,7 @@ function PlannerPanel() {
             <CardHeader
               title="Generated experiment hypotheses"
               description={cp ? cp.summary : p.status === "failed" ? "Plan generation failed"
-                : p.status === "cancelled" ? "Plan generation was cancelled" : "Waiting for the Planner Agent"}
+                : p.status === "cancelled" ? "Plan generation was cancelled" : "Waiting for the Resilience Planning Agent"}
               actions={
                 <>
                   <PlanStatusBadge value={p.status} />
@@ -443,7 +443,7 @@ function PlannerPanel() {
                       onClick={() => cancelGeneration(p.plan_id)}
                       loading={rowBusy[p.plan_id] === "cancel"}
                       disabled={!!rowBusy[p.plan_id]}
-                      title="Stop the Planner Agent and discard this generation"
+                      title="Stop the Resilience Planning Agent and discard this generation"
                     >
                       <Ban className="size-3.5" /> Cancel generation
                     </Button>
@@ -463,7 +463,7 @@ function PlannerPanel() {
                     variant="primary"
                     onClick={() => setConfirmOpen(true)}
                     disabled={!cp || !["approved", "executed"].includes(p.status) || execJob.job?.status === "running"}
-                    title={["approved", "executed"].includes(p.status) ? "Run with the Chaos Executor" : "Approve the plan first"}
+                    title={["approved", "executed"].includes(p.status) ? "Run with the Resilience Test Executor" : "Approve the plan first"}
                   >
                     <Play className="size-3.5" /> Execute plan
                   </Button>
@@ -475,7 +475,7 @@ function PlannerPanel() {
                 <ErrorState error={new Error(p.error ?? "Planner failed")} />
               ) : p.status === "cancelled" ? (
                 <Callout tone="neutral" title="Generation cancelled">
-                  The Planner Agent run for this plan was stopped{p.cancelled_at ? ` ${fmtRelative(p.cancelled_at)}` : ""}. Analyze the
+                  The Resilience Planning Agent run for this plan was stopped{p.cancelled_at ? ` ${fmtRelative(p.cancelled_at)}` : ""}. Analyze the
                   Compose file again to generate a new plan, or delete this one from Plan history.
                 </Callout>
               ) : generating || !cp ? (
@@ -503,7 +503,7 @@ function PlannerPanel() {
                     })}
                   </ol>
                   <details className="rounded-md border border-line bg-panel-2">
-                    <summary className="cursor-pointer px-3 py-2 text-xs text-ink-2">Experiment configuration preview (ChaosPlan JSON)</summary>
+                    <summary className="cursor-pointer px-3 py-2 text-xs text-ink-2">Experiment configuration preview (ResilienceTestPlan JSON)</summary>
                     <pre className="max-h-96 overflow-auto border-t border-line p-3 font-mono text-[11.5px] text-ink-2">
                       {JSON.stringify(cp, null, 2)}
                     </pre>
@@ -527,7 +527,7 @@ function PlannerPanel() {
           <ConfirmDialog
             open={confirmOpen}
             onOpenChange={setConfirmOpen}
-            title="Execute chaos plan?"
+            title="Execute resilience test plan?"
             description="Faults will be injected into the local stack through Toxiproxy. Each fault is removed after its duration."
             confirmLabel="Inject faults"
             tone="danger"
@@ -610,7 +610,7 @@ function DependencyList({ plan }: { plan: PlanRecord }) {
   );
 }
 
-function Hypothesis({ index, e }: { index: number; e: ChaosExperiment }) {
+function Hypothesis({ index, e }: { index: number; e: ResilienceTest }) {
   const params = ([
     ["latency_ms", e.latency_ms], ["jitter_ms", e.jitter_ms], ["rate_kb", e.rate_kb],
     ["timeout_ms", e.timeout_ms], ["average_size", e.average_size],
@@ -714,7 +714,7 @@ function AnalyzerPanel() {
                 onClick={start}
                 loading={starting || job?.status === "running"}
                 disabled={!d.can_analyze || job?.status === "running"}
-                title={d.analyze_unavailable_reason ?? "Run the Analyzer Agent"}
+                title={d.analyze_unavailable_reason ?? "Run the Resilience Analysis Agent"}
               >
                 <Sparkles className="size-3.5" /> Analyze experiment
               </Button>
@@ -734,7 +734,7 @@ function AnalyzerPanel() {
       </Card>
 
       {!experiments.data?.length && !experiments.loading ? (
-        <Card><EmptyState title="No completed experiments" description="The Analyzer works on experiments executed by the Chaos Executor." action={<Link to="/new"><Button size="sm">New experiment</Button></Link>} /></Card>
+        <Card><EmptyState title="No completed experiments" description="The Analyzer works on experiments executed by the Resilience Test Executor." action={<Link to="/new"><Button size="sm">New experiment</Button></Link>} /></Card>
       ) : null}
       {detail.error ? <ErrorState error={detail.error} onRetry={detail.reload} /> : null}
       {d && !rca && !d.can_analyze && d.analyze_unavailable_reason ? (
@@ -745,7 +745,7 @@ function AnalyzerPanel() {
       ) : null}
       {job ? (
         <Card>
-          <CardHeader title="Analyzer Agent run" description={job.job_id} />
+          <CardHeader title="Resilience Analysis Agent run" description={job.job_id} />
           <CardBody><JobMonitor job={job} /></CardBody>
         </Card>
       ) : null}
@@ -807,7 +807,7 @@ function AnalyzerPanel() {
             />
             <CardBody>
               {rca ? <><AnalyzerInfo rca={rca} /><Markdown>{rca.rca_markdown}</Markdown></> : (
-                <EmptyState title="No RCA report for this experiment" description={d.can_analyze ? "Use “Analyze experiment” to run the Analyzer Agent." : d.analyze_unavailable_reason ?? undefined} />
+                <EmptyState title="No RCA report for this experiment" description={d.can_analyze ? "Use “Analyze experiment” to run the Resilience Analysis Agent." : d.analyze_unavailable_reason ?? undefined} />
               )}
             </CardBody>
           </Card>

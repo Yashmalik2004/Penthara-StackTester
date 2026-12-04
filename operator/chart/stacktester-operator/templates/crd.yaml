@@ -2,16 +2,16 @@
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
-  name: chaosexperiments.chaos.agent.io
+  name: resiliencetests.resilience.stacktester.io
   labels:
-    {{- include "chaos-operator.labels" . | nindent 4 }}
+    {{- include "stacktester-operator.labels" . | nindent 4 }}
 spec:
-  group: chaos.agent.io
+  group: resilience.stacktester.io
   names:
-    kind: ChaosExperiment
-    listKind: ChaosExperimentList
-    plural: chaosexperiments
-    singular: chaosexperiment
+    kind: ResilienceTest
+    listKind: ResilienceTestList
+    plural: resiliencetests
+    singular: resiliencetest
     shortNames:
       - chex
   scope: Namespaced
@@ -46,12 +46,12 @@ spec:
                   description: >
                     Name of a ConfigMap in the same namespace containing a
                     'docker-compose.yml' key. When set, the operator runs the
-                    PlannerAgent to generate experiments automatically.
+                    Resilience Planning Agent to generate experiments automatically.
                 experiments:
                   type: array
                   description: >
-                    Inline list of experiments. If provided, the Planner is
-                    skipped and the Executor runs these directly.
+                    Inline list of experiments. If provided, the Resilience
+                    Planning Agent is skipped and the Resilience Test Executor runs these directly.
                   items:
                     type: object
                     required:
@@ -109,7 +109,7 @@ spec:
                 modelName:
                   type: string
                   default: gpt-4o-mini
-                  description: LLM model name for PlannerAgent and AnalyzerAgent.
+                  description: LLM model name for the Resilience Planning Agent and Resilience Analysis Agent.
                 dryRun:
                   type: boolean
                   default: false

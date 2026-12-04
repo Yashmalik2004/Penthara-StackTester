@@ -15,7 +15,7 @@ import time
 import httpx
 
 from stacktester.client import ToxiproxyClient
-from stacktester.scenarios import ChaosScenarios, ProxyTarget
+from stacktester.scenarios import FailureScenarios, ProxyTarget
 
 logging.basicConfig(
     level=logging.INFO,
@@ -76,7 +76,7 @@ def main() -> None:
     redis_client = ToxiproxyClient("http://localhost:8474")
     db_client = ToxiproxyClient("http://localhost:8475")
 
-    chaos = ChaosScenarios(
+    scenarios = FailureScenarios(
         targets={
             "redis": ProxyTarget(client=redis_client, proxy_name="redis"),
             "db": ProxyTarget(client=db_client, proxy_name="postgres"),
@@ -85,7 +85,7 @@ def main() -> None:
 
     # ── 0. Baseline ─────────────────────────────────────────
     section("Baseline — everything healthy")
-    chaos.reset_all()
+    scenarios.reset_all()
     log.info("health: %s", api_health())
     log.info("put redis: %s", api_put_kv("hello", "world"))
     log.info("get redis: %s", api_get_kv("hello"))
@@ -94,42 +94,42 @@ def main() -> None:
 
     # ── 1. Redis latency ────────────────────────────────────
     section("Scenario 1 — Redis latency +500ms")
-    chaos.add_latency("redis", latency_ms=500, jitter_ms=100)
+    scenarios.add_latency("redis", latency_ms=500, jitter_ms=100)
     log.info("get redis (slow): %s", api_get_kv("hello"))
-    chaos.remove_latency("redis")
+    scenarios.remove_latency("redis")
     log.info("get redis (fast): %s", api_get_kv("hello"))
 
     # ── 2. PostgreSQL partition ──────────────────────────────
     section("Scenario 2 — PostgreSQL full partition")
-    chaos.partition("db")
+    scenarios.partition("db")
     log.info("get db (partitioned): %s", api_get_db("hello"))
     log.info("health: %s", api_health())
-    chaos.heal_partition("db")
+    scenarios.heal_partition("db")
     time.sleep(1)
     log.info("get db (healed): %s", api_get_db("hello"))
 
     # ── 3. Redis bandwidth throttle ─────────────────────────
     section("Scenario 3 — Redis bandwidth 1 KB/s")
-    chaos.add_bandwidth_limit("redis", rate_kb=1)
+    scenarios.add_bandwidth_limit("redis", rate_kb=1)
     log.info("get redis (throttled): %s", api_get_kv("hello"))
-    chaos.remove_bandwidth_limit("redis")
+    scenarios.remove_bandwidth_limit("redis")
 
     # ── 4. Flaky DB connection ───────────────────────────────
     section("Scenario 4 — Flaky DB (3s outage)")
-    chaos.flaky_connection("db", down_seconds=3.0)
+    scenarios.flaky_connection("db", down_seconds=3.0)
     log.info("get db (after flaky): %s", api_get_db("hello"))
 
     # ── 5. Simultaneous faults ───────────────────────────────
     section("Scenario 5 — Both Redis + DB degraded")
-    chaos.add_latency("redis", latency_ms=800)
-    chaos.add_latency("db", latency_ms=800)
+    scenarios.add_latency("redis", latency_ms=800)
+    scenarios.add_latency("db", latency_ms=800)
     log.info("health: %s", api_health())
     log.info("get redis: %s", api_get_kv("hello"))
     log.info("get db:    %s", api_get_db("hello"))
 
     # ── Cleanup ──────────────────────────────────────────────
     section("Cleanup — reset all toxics")
-    chaos.reset_all()
+    scenarios.reset_all()
     log.info("health: %s", api_health())
     log.info("Done.")
 

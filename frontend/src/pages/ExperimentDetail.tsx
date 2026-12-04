@@ -389,8 +389,8 @@ function RcaCard({ d, reload }: { d: Detail; reload: () => void }) {
         title="Root cause analysis"
         description={
           rca
-            ? `Analyzer Agent · ${fmtTime(rca.generated_at)} · ${rca.missing_sections.length ? `missing: ${rca.missing_sections.join(", ")}` : "all 11 sections present"}`
-            : "Analyzer Agent report"
+            ? `Resilience Analysis Agent · ${fmtTime(rca.generated_at)} · ${rca.missing_sections.length ? `missing: ${rca.missing_sections.join(", ")}` : "all 11 sections present"}`
+            : "Resilience Analysis Agent report"
         }
         actions={
           rca ? (
@@ -422,7 +422,7 @@ function RcaCard({ d, reload }: { d: Detail; reload: () => void }) {
         ) : d.rca?.status === "failed" ? (
           <Callout tone="critical" title="RCA generation failed">{d.rca.rca_markdown}</Callout>
         ) : (
-          <EmptyState title="No RCA report" description={d.can_analyze ? "Run the Analyzer Agent to generate one." : d.analyze_unavailable_reason ?? undefined} />
+          <EmptyState title="No RCA report" description={d.can_analyze ? "Run the Resilience Analysis Agent to generate one." : d.analyze_unavailable_reason ?? undefined} />
         )}
       </CardBody>
     </Card>

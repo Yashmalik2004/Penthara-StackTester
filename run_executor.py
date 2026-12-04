@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Entry point: execute a chaos plan against the live ensemble.
+Entry point: execute a resilience test plan against the live ensemble.
 
 Usage:
-    python run_executor.py                    # uses ./chaos_plan.json
+    python run_executor.py                    # uses ./resilience_test_plan.json
     python run_executor.py path/to/plan.json  # custom plan
     python run_executor.py plan.json --cooldown 20 --recovery-window 30 --preflight-timeout 30
 """
@@ -29,6 +29,11 @@ logging.basicConfig(
 )
 log = logging.getLogger("run_executor")
 
+DEFAULT_PLAN_FILE = "resilience_test_plan.json"
+# Plan file name written by run_planner.py before the terminology migration;
+# used only when no plan path is given and the current default does not exist.
+LEGACY_PLAN_FILE = "chaos_plan.json"
+
 
 def _non_negative(value: str) -> float:
     v = float(value)
@@ -38,8 +43,8 @@ def _non_negative(value: str) -> float:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Execute a StackTester chaos plan.")
-    ap.add_argument("plan", nargs="?", default="chaos_plan.json", help="plan JSON path")
+    ap = argparse.ArgumentParser(description="Execute a StackTester resilience test plan.")
+    ap.add_argument("plan", nargs="?", default=DEFAULT_PLAN_FILE, help="plan JSON path")
     ap.add_argument("--cooldown", type=_non_negative, default=DEFAULT_COOLDOWN_SECONDS,
                     help="seconds to wait after a fault before the next experiment (default %(default)s)")
     ap.add_argument("--recovery-window", type=_non_negative, default=DEFAULT_RECOVERY_WINDOW_SECONDS,
@@ -57,6 +62,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     plan_path = Path(args.plan)
+    if not plan_path.exists() and args.plan == DEFAULT_PLAN_FILE and Path(LEGACY_PLAN_FILE).exists():
+        log.warning("%s not found; using the plan file from an earlier version: %s",
+                    DEFAULT_PLAN_FILE, LEGACY_PLAN_FILE)
+        plan_path = Path(LEGACY_PLAN_FILE)
     if not plan_path.exists():
         log.error("File not found: %s", plan_path)
         sys.exit(1)

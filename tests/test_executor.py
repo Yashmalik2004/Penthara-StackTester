@@ -260,7 +260,7 @@ def test_same_probe_key_used_for_every_cycle(h: Harness) -> None:
     result = _run(_experiment(duration=6))
     assert len(h.probe_keys) == 3 + 3 + 3
     assert set(h.probe_keys) == {result["probe_key"]}
-    assert result["probe_key"].startswith("chaosprobe-exp-redis-latency-01-")
+    assert result["probe_key"].startswith("stprobe-exp-redis-latency-01-")
 
 
 def test_probe_key_is_unique_per_experiment(h: Harness) -> None:
@@ -519,7 +519,7 @@ def test_toxic_names_are_owned_and_unique(h: Harness) -> None:
     assert r1["toxic_name"].startswith("stacktester-exp-redis-latency-01-")
     assert r1["toxic_name"] != r2["toxic_name"]
     assert executor.is_owned_toxic(r1["toxic_name"])
-    assert not executor.is_owned_toxic("chaos-exp-redis-latency-01")
+    assert not executor.is_owned_toxic("manual-exp-redis-latency-01")
     assert not executor.is_owned_toxic("manual-latency")
 
 

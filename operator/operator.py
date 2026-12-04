@@ -1,4 +1,4 @@
-"""Chaos Experiment Kubernetes Operator — kopf handlers.
+"""StackTester Resilience Test Kubernetes Operator — kopf handlers.
 
 Reconcile loop:
   CR create → Planning (optional) → Executing → Analyzing → Completed / Failed
@@ -17,8 +17,8 @@ import kopf
 from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 
-from stacktester.executor import build_executor_graph
-from stacktester.models import ChaosExperiment, ChaosPlan, FaultType, RiskLevel
+from stacktester.executor import build_executor_graph, is_owned_toxic
+from stacktester.models import ResilienceTest, ResilienceTestPlan, FaultType, RiskLevel
 from stacktester.planner import build_planner_graph
 
 from metrics import (
@@ -30,7 +30,7 @@ from metrics import (
 )
 from k8s_logs import collect_pod_logs
 
-logger = logging.getLogger("chaos_operator")
+logger = logging.getLogger("stacktester_operator")
 
 # ── Startup: launch Prometheus metrics server ─────────────────
 
@@ -40,7 +40,7 @@ METRICS_PORT = 8000
 @kopf.on.startup()
 def on_startup(settings: kopf.OperatorSettings, **_: Any) -> None:
     settings.posting.level = logging.WARNING
-    settings.persistence.finalizer = "chaos.agent.io/finalizer"
+    settings.persistence.finalizer = "resilience.stacktester.io/finalizer"
     start_metrics_server(METRICS_PORT)
     logger.info("Prometheus metrics server started on :%d", METRICS_PORT)
 
@@ -74,10 +74,10 @@ def _patch_status(
 ) -> None:
     api = _k8s_custom_api()
     api.patch_namespaced_custom_object_status(
-        group="chaos.agent.io",
+        group="resilience.stacktester.io",
         version="v1alpha1",
         namespace=namespace,
-        plural="chaosexperiments",
+        plural="resiliencetests",
         name=name,
         body={"status": patch},
     )
@@ -130,15 +130,15 @@ def _camel_to_snake(d: dict[str, Any]) -> dict[str, Any]:
 
 
 def _inline_to_plan(experiments_spec: list[dict[str, Any]]) -> dict[str, Any]:
-    """Build a ChaosPlan dict from inline CR experiments (skip planner)."""
+    """Build a ResilienceTestPlan dict from inline CR experiments (skip planner)."""
     parsed = []
     for raw in experiments_spec:
         snake = _camel_to_snake(raw)
-        exp = ChaosExperiment(**snake)
+        exp = ResilienceTest(**snake)
         parsed.append(exp)
 
-    plan = ChaosPlan(
-        summary="Inline experiments from ChaosExperiment CR (planner skipped)",
+    plan = ResilienceTestPlan(
+        summary="Inline experiments from ResilienceTest CR (planner skipped)",
         total_experiments=len(parsed),
         experiments=parsed,
         execution_order=[e.experiment_id for e in parsed],
@@ -148,7 +148,7 @@ def _inline_to_plan(experiments_spec: list[dict[str, Any]]) -> dict[str, Any]:
 
 # ── Main reconcile: on.create ─────────────────────────────────
 
-@kopf.on.create("chaos.agent.io", "v1alpha1", "chaosexperiments", timeout=600)
+@kopf.on.create("resilience.stacktester.io", "v1alpha1", "resiliencetests", timeout=600)
 def on_create(
     spec: kopf.Spec,
     name: str,
@@ -190,7 +190,7 @@ def on_create(
             if result.get("error"):
                 raise RuntimeError(result["error"])
 
-            plan_dict = result["chaos_plan"]
+            plan_dict = result["test_plan"]
             _patch_status(cr_name, namespace, {
                 "plan": plan_dict,
                 "totalExperiments": plan_dict.get("total_experiments", 0),
@@ -300,13 +300,13 @@ def on_create(
     })
     _set_condition(cr_name, namespace, "ExecutionComplete", "True", "Done", overall)
 
-    logger.info("ChaosExperiment %s/%s completed: %s", namespace, cr_name, overall)
+    logger.info("ResilienceTest %s/%s completed: %s", namespace, cr_name, overall)
     return {"overall_status": overall, "total_experiments": len(results)}
 
 
 # ── on.delete: safety-net cleanup ─────────────────────────────
 
-@kopf.on.delete("chaos.agent.io", "v1alpha1", "chaosexperiments", optional=True)
+@kopf.on.delete("resilience.stacktester.io", "v1alpha1", "resiliencetests", optional=True)
 def on_delete(
     spec: kopf.Spec,
     name: str,
@@ -335,18 +335,18 @@ def on_delete(
                 toxics_resp.raise_for_status()
                 for toxic in toxics_resp.json():
                     toxic_name = toxic.get("name", "")
-                    if toxic_name.startswith("chaos-"):
+                    if is_owned_toxic(toxic_name):
                         c.delete(f"/proxies/{proxy_name}/toxics/{toxic_name}")
                         logger.info("Cleanup: removed toxic %s from %s", toxic_name, proxy_name)
         except Exception as exc:
             logger.warning("Cleanup: could not clean toxics on %s: %s", proxy_name, exc)
 
-    logger.info("ChaosExperiment %s/%s deleted, cleanup done", namespace, name)
+    logger.info("ResilienceTest %s/%s deleted, cleanup done", namespace, name)
 
 
 # ── on.resume: re-reconcile after operator restart ────────────
 
-@kopf.on.resume("chaos.agent.io", "v1alpha1", "chaosexperiments")
+@kopf.on.resume("resilience.stacktester.io", "v1alpha1", "resiliencetests")
 def on_resume(
     status: kopf.Status,
     name: str,
@@ -357,4 +357,4 @@ def on_resume(
     """Restore Prometheus gauge state from existing CR status."""
     phase = status.get("phase", "Pending")
     set_phase(name, namespace, phase)
-    logger.info("Resumed ChaosExperiment %s/%s in phase %s", namespace, name, phase)
+    logger.info("Resumed ResilienceTest %s/%s in phase %s", namespace, name, phase)

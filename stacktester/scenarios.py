@@ -1,4 +1,4 @@
-"""Pre-built chaos scenarios wired to toxiproxy."""
+"""Pre-built failure scenarios wired to toxiproxy."""
 from __future__ import annotations
 
 import logging
@@ -19,14 +19,14 @@ class ProxyTarget:
 
 
 @dataclass
-class ChaosScenarios:
+class FailureScenarios:
     """
     Orchestrates fault-injection scenarios across multiple toxiproxy sidecars.
 
     Usage:
         redis_target = ProxyTarget(ToxiproxyClient("http://localhost:8474"), "redis")
         db_target    = ProxyTarget(ToxiproxyClient("http://localhost:8475"), "postgres")
-        chaos = ChaosScenarios(targets={"redis": redis_target, "db": db_target})
+        scenarios = FailureScenarios(targets={"redis": redis_target, "db": db_target})
     """
     targets: dict[str, ProxyTarget] = field(default_factory=dict)
 

@@ -1,11 +1,11 @@
 apiVersion: v2
-name: chaos-operator
-description: Kubernetes operator for automated chaos engineering experiments via toxiproxy
+name: stacktester-operator
+description: Kubernetes operator for automated resilience testing via toxiproxy
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
 keywords:
-  - chaos-engineering
+  - resilience-testing
   - operator
   - toxiproxy
   - resilience

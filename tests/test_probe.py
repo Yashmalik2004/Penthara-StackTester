@@ -127,7 +127,7 @@ def test_probe_keys_are_unique_and_prefixed() -> None:
     keys = {make_probe_key("exp redis/latency") for _ in range(100)}
     assert len(keys) == 100
     for k in keys:
-        assert k.startswith("chaosprobe-exp-redis-latency-")
+        assert k.startswith("stprobe-exp-redis-latency-")
         assert "/" not in k and " " not in k
 
 

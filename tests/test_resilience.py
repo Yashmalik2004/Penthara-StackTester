@@ -366,7 +366,7 @@ def test_analyzer_receives_assessment_without_recalculation() -> None:
     reply = reply.replace("LLM text for 11. Resilience Assessment.",
                           "| Overall | 99.99 |\nAvailability stayed intact.")
     model = _FakeModel(reply)
-    exp = analyzer.ChaosExperiment(
+    exp = analyzer.ResilienceTest(
         experiment_id="e1", target_service="redis", fault_type="latency", duration_seconds=6,
         rationale="r", expected_impact="e", risk_level="low", rollback="u", latency_ms=300)
     md = analyzer.generate_rca(exp, r, {"api": "log"}, model=model)
@@ -389,7 +389,7 @@ def test_analyzer_handles_missing_assessment() -> None:
     r = result()
     r["resilience_assessment"] = None
     reply = "## 1. Executive Summary\nx\n"
-    exp = analyzer.ChaosExperiment(
+    exp = analyzer.ResilienceTest(
         experiment_id="e1", target_service="redis", fault_type="latency", duration_seconds=6,
         rationale="r", expected_impact="e", risk_level="low", rollback="u")
     md = analyzer.generate_rca(exp, r, {}, model=_FakeModel(reply))

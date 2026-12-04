@@ -2,17 +2,17 @@
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: {{ include "chaos-operator.fullname" . }}
+  name: {{ include "stacktester-operator.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "chaos-operator.labels" . | nindent 4 }}
+    {{- include "stacktester-operator.labels" . | nindent 4 }}
     {{- with .Values.serviceMonitor.additionalLabels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
   selector:
     matchLabels:
-      {{- include "chaos-operator.selectorLabels" . | nindent 6 }}
+      {{- include "stacktester-operator.selectorLabels" . | nindent 6 }}
   endpoints:
     - port: metrics
       path: /metrics

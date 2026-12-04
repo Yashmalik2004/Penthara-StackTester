@@ -1,4 +1,4 @@
-"""LangGraph ExecutorAgent — runs chaos experiments from a ChaosPlan against live toxiproxy sidecars."""
+"""Resilience Test Executor (deterministic LangGraph workflow) — runs resilience tests from a ResilienceTestPlan against live toxiproxy sidecars."""
 from __future__ import annotations
 
 import logging
@@ -25,7 +25,7 @@ from stacktester.metrics import (
     calculate_stage_metrics,
     is_healthy_recovery_cycle,
 )
-from stacktester.models import ChaosExperiment, ChaosPlan, FaultType
+from stacktester.models import ResilienceTest, ResilienceTestPlan, FaultType
 from stacktester.resilience import ResilienceAssessment, assess_resilience
 from stacktester.probe import (
     DEFAULT_API_BASE_URL,
@@ -136,15 +136,15 @@ def is_owned_toxic(name: Any) -> bool:
     return isinstance(name, str) and name.startswith(OWNED_TOXIC_PREFIX)
 
 
-def _new_toxic_name(experiment: ChaosExperiment) -> str:
+def _new_toxic_name(experiment: ResilienceTest) -> str:
     """Unique per injection, so a leftover from a crashed run can never collide."""
     return f"{OWNED_TOXIC_PREFIX}{experiment.experiment_id}-{uuid.uuid4().hex[:8]}"
 
 
 def _build_toxic_payload(
-    experiment: ChaosExperiment, toxic_name: str | None = None,
+    experiment: ResilienceTest, toxic_name: str | None = None,
 ) -> dict[str, Any]:
-    """Map ChaosExperiment flat fields → toxiproxy POST /toxics payload."""
+    """Map ResilienceTest flat fields → toxiproxy POST /toxics payload."""
     ft = experiment.fault_type
     name = toxic_name or _new_toxic_name(experiment)
 
@@ -442,7 +442,7 @@ def _verify_cleanup(base_url: str, proxy_name: str, is_partition: bool) -> tuple
 
 
 def _cleanup_fault(
-    exp: ChaosExperiment, base_url: str, inject_ok: bool, toxic_name: str | None = None,
+    exp: ResilienceTest, base_url: str, inject_ok: bool, toxic_name: str | None = None,
 ) -> dict[str, Any]:
     """Remove the fault and verify, escalating only as far as is safe.
 
@@ -714,10 +714,10 @@ class ExecutorState(TypedDict, total=False):
 def node_load_plan(state: ExecutorState) -> ExecutorState:
     """Validate plan and build ordered experiment list."""
     logger.info("node: load_plan")
-    plan = ChaosPlan(**state["plan"])
+    plan = ResilienceTestPlan(**state["plan"])
 
     experiment_map = {e.experiment_id: e for e in plan.experiments}
-    ordered: list[ChaosExperiment] = []
+    ordered: list[ResilienceTest] = []
     for eid in plan.execution_order:
         if eid in experiment_map:
             ordered.append(experiment_map[eid])
@@ -741,7 +741,7 @@ def node_execute_experiment(state: ExecutorState) -> ExecutorState:
     """
     idx = state["current_index"]
     exp_data = state["experiments"][idx]
-    exp = ChaosExperiment(**exp_data)
+    exp = ResilienceTest(**exp_data)
     proxy_api_map: dict[str, str] = state.get("proxy_api_map", DEFAULT_PROXY_API_MAP)
     healthcheck_url: str = state.get("healthcheck_url", DEFAULT_HEALTHCHECK_URL)
     api_base_url: str = state.get("api_base_url", DEFAULT_API_BASE_URL)
@@ -941,7 +941,7 @@ def node_analyze(state: ExecutorState) -> ExecutorState:
 
     last_result = results[-1]
     idx = state["current_index"]
-    exp = ChaosExperiment(**state["experiments"][idx])
+    exp = ResilienceTest(**state["experiments"][idx])
     compose_dir = state.get("compose_project_dir")
 
     logger.info("node: analyze %s", exp.experiment_id)
@@ -988,7 +988,7 @@ def node_final_cleanup(state: ExecutorState) -> ExecutorState:
 def node_summarize(state: ExecutorState) -> ExecutorState:
     """Produce final execution report."""
     logger.info("node: summarize")
-    plan = ChaosPlan(**state["plan"])
+    plan = ResilienceTestPlan(**state["plan"])
     results = [ExperimentResult(**r) for r in state["results"]]
 
     healthy_count = sum(1 for r in results if r.status == ServiceStatus.HEALTHY)
@@ -1028,7 +1028,7 @@ def build_executor_graph() -> StateGraph:
 
     Invoke with:
         result = graph.invoke({
-            "plan": <chaos_plan_dict>,
+            "plan": <test_plan_dict>,
             "proxy_api_map": {"redis": "http://localhost:8474", ...},  # optional
             "healthcheck_url": "http://localhost:8081/health",         # optional
             "api_base_url": "http://localhost:8081",                   # optional

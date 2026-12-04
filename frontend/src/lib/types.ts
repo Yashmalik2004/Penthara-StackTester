@@ -132,7 +132,7 @@ export interface ExperimentResult {
   probe_payload_bytes?: number | null;
 }
 
-export interface ChaosExperiment {
+export interface ResilienceTest {
   experiment_id: string;
   target_service: string;
   fault_type: FaultType;
@@ -150,10 +150,10 @@ export interface ChaosExperiment {
   delay_us: number | null;
 }
 
-export interface ChaosPlan {
+export interface ResilienceTestPlan {
   summary: string;
   total_experiments: number;
-  experiments: ChaosExperiment[];
+  experiments: ResilienceTest[];
   execution_order: string[];
   warnings: string[];
 }
@@ -198,7 +198,7 @@ export interface PlanRecord extends InfraParse {
   approved_at: string | null;
   run_ids: string[];
   error: string | null;
-  chaos_plan: ChaosPlan | null;
+  test_plan: ResilienceTestPlan | null;
   compose_yaml?: string;
   /** Deterministic consistency warnings computed on read; the stored plan is unchanged. */
   review_warnings?: string[];
@@ -214,7 +214,7 @@ export interface PlanListItem {
   error: string | null;
   total_experiments: number;
   updated_at?: string;
-  /** True while a Planner Agent job in this server process owns the generation. */
+  /** True while a Resilience Planning Agent job in this server process owns the generation. */
   generation_active?: boolean;
 }
 
@@ -345,7 +345,7 @@ export interface RunView {
 
 export interface ExperimentDetail {
   summary: ExperimentSummary;
-  configuration: ChaosExperiment | null;
+  configuration: ResilienceTest | null;
   result: ExperimentResult;
   rca: RcaInfo | null;
   run: RunView;

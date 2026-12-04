@@ -1,7 +1,7 @@
 [project]
 name = "stacktester"
 version = "0.1.0"
-description = "AI-powered infrastructure resilience and chaos testing for Docker Compose"
+description = "AI-powered infrastructure resilience testing and failure simulation for Docker Compose"
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.28",

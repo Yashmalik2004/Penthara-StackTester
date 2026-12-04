@@ -120,7 +120,7 @@ export default function Overview() {
 
       <div className="mt-4 grid gap-4 lg:grid-cols-2">
         <Card>
-          <CardHeader title="Latest RCA findings" description="Executive summaries from Analyzer Agent reports." icon={<FileText className="size-4" />} />
+          <CardHeader title="Latest RCA findings" description="Executive summaries from Resilience Analysis Agent reports." icon={<FileText className="size-4" />} />
           <CardBody className="space-y-3">
             {!s ? (
               <Skeleton className="h-24 w-full" />
@@ -142,7 +142,7 @@ export default function Overview() {
                 </Link>
               ))
             ) : (
-              <EmptyState title="No RCA reports yet" description="The Analyzer Agent writes a report after each executed experiment (requires OPENAI_API_KEY)." />
+              <EmptyState title="No RCA reports yet" description="The Resilience Analysis Agent writes a report after each executed experiment (requires OPENAI_API_KEY)." />
             )}
           </CardBody>
         </Card>
@@ -220,9 +220,9 @@ function InfraCard() {
 
 function ActivityRow({ a }: { a: ActivityEntry }) {
   const label = {
-    planner: "Planner Agent",
-    executor: "Chaos Executor",
-    analyzer: "Analyzer Agent",
+    planner: "Resilience Planning Agent",
+    executor: "Resilience Test Executor",
+    analyzer: "Resilience Analysis Agent",
   }[a.agent] ?? a.agent;
   const link = a.ref.run_id && a.ref.experiment_id
     ? `/experiments/${encodeURIComponent(`${a.ref.run_id}__${a.ref.experiment_id}`)}`

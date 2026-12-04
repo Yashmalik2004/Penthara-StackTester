@@ -43,7 +43,7 @@ export default function NewExperiment() {
     <>
       <PageHeader
         title="New experiment"
-        description="Configure a single fault experiment. It is executed by the existing Chaos Executor workflow as a one-experiment plan."
+        description="Configure a single fault experiment. It is executed by the existing Resilience Test Executor workflow as a one-experiment plan."
       />
       {catalog.error ? <ErrorState error={catalog.error} onRetry={catalog.reload} /> : null}
       {!catalog.data && catalog.loading ? <Skeleton className="h-96" /> : null}

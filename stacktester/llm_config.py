@@ -1,4 +1,4 @@
-"""Central configuration and model factory for the Chaos Analyzer Agent's LLM.
+"""Central configuration and model factory for the Resilience Analysis Agent's LLM.
 
 Every analysis path (the executor's ``node_analyze`` and the dashboard's manual
 "Analyze experiment" job) obtains its chat model from :func:`create_analyzer_model`,

@@ -1,19 +1,19 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "chaos-operator.fullname" . }}
+  name: {{ include "stacktester-operator.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "chaos-operator.labels" . | nindent 4 }}
+    {{- include "stacktester-operator.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
-      {{- include "chaos-operator.selectorLabels" . | nindent 6 }}
+      {{- include "stacktester-operator.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "chaos-operator.selectorLabels" . | nindent 8 }}
+        {{- include "stacktester-operator.selectorLabels" . | nindent 8 }}
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ .Values.metricsPort | quote }}
@@ -22,7 +22,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
-      serviceAccountName: {{ include "chaos-operator.serviceAccountName" . }}
+      serviceAccountName: {{ include "stacktester-operator.serviceAccountName" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -44,7 +44,7 @@ spec:
             - name: OPENAI_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "chaos-operator.secretName" . }}
+                  name: {{ include "stacktester-operator.secretName" . }}
                   key: {{ .Values.existingSecret.key | default "openai-api-key" }}
           {{- with .Values.securityContext }}
           securityContext:

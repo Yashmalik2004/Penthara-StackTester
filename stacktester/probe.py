@@ -37,7 +37,7 @@ PROBE_ENDPOINTS: dict[str, str] = {
 
 DEFAULT_API_BASE_URL = "http://localhost:8081"
 DEFAULT_PROBE_TIMEOUT_SECONDS = 10.0
-PROBE_KEY_PREFIX = "chaosprobe"
+PROBE_KEY_PREFIX = "stprobe"
 MIN_REQUEST_SECONDS = 0.05  # below this much remaining time a request is skipped
 _MAX_ERROR_LEN = 300
 

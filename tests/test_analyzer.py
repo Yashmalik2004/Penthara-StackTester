@@ -21,7 +21,7 @@ from stacktester.analyzer import (
     summarize_probe_errors,
 )
 from stacktester.metrics import calculate_experiment_metrics
-from stacktester.models import ChaosExperiment
+from stacktester.models import ResilienceTest
 
 T0 = "2026-01-01T12:00:00+00:00"
 
@@ -76,7 +76,7 @@ def _cycle(*reqs: dict) -> dict:
             "observations": list(reqs)}
 
 
-EXPERIMENT = ChaosExperiment(
+EXPERIMENT = ResilienceTest(
     experiment_id="exp-redis-latency-01", target_service="redis", fault_type="latency",
     duration_seconds=6, rationale="test redis latency", expected_impact="slower",
     risk_level="low", rollback="remove toxic", latency_ms=300, jitter_ms=10,

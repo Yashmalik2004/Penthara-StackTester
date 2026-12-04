@@ -1,28 +1,28 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: chaos-operator
-  namespace: chaos-system
+  name: stacktester-operator
+  namespace: stacktester-system
   labels:
-    app: chaos-operator
+    app: stacktester-operator
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: chaos-operator
+      app: stacktester-operator
   template:
     metadata:
       labels:
-        app: chaos-operator
+        app: stacktester-operator
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "8000"
         prometheus.io/path: "/metrics"
     spec:
-      serviceAccountName: chaos-operator
+      serviceAccountName: stacktester-operator
       containers:
         - name: operator
-          image: chaos-operator:latest
+          image: stacktester-operator:latest
           imagePullPolicy: IfNotPresent
           command: ["kopf", "run", "/app/operator.py", "--verbose"]
           ports:
@@ -33,7 +33,7 @@ spec:
             - name: OPENAI_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: chaos-operator-secrets
+                  name: stacktester-operator-secrets
                   key: openai-api-key
           resources:
             requests:
@@ -58,13 +58,13 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: chaos-operator-metrics
-  namespace: chaos-system
+  name: stacktester-operator-metrics
+  namespace: stacktester-system
   labels:
-    app: chaos-operator
+    app: stacktester-operator
 spec:
   selector:
-    app: chaos-operator
+    app: stacktester-operator
   ports:
     - name: metrics
       port: 8000

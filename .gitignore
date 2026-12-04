@@ -15,6 +15,8 @@ dist/
 .idea/
 reports/
 execution_report.json
+resilience_test_plan.json
+# plan file name used by earlier versions (may still exist locally)
 chaos_plan.json
 *.log
 *.tgz

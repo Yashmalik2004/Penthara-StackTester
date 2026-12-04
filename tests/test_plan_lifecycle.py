@@ -61,7 +61,7 @@ class GatedPlanner:
             assert self.release.wait(10), "test never released the fake planner"
             if self.fail:
                 raise RuntimeError(self.fail)
-            return {"chaos_plan": EXAMPLE_PLAN}
+            return {"test_plan": EXAMPLE_PLAN}
         finally:
             self.finished.set()
 
@@ -89,7 +89,7 @@ def write_plan(settings: Settings, plan_id: str, **fields: Any) -> Path:
     plans.mkdir(parents=True, exist_ok=True)
     plan = {"plan_id": plan_id, "source": "planner", "status": "draft", "filename": "dc.yml",
             "created_at": "2026-12-03T11:50:20+00:00", "updated_at": "2026-12-03T11:50:20+00:00",
-            "approved_at": None, "run_ids": [], "error": None, "chaos_plan": EXAMPLE_PLAN,
+            "approved_at": None, "run_ids": [], "error": None, "test_plan": EXAMPLE_PLAN,
             "services": {}, "dependency_graph": {}, "graph_summary": "", "critical_services": []}
     plan.update(fields)
     path = plans / f"{plan_id}.json"
@@ -101,7 +101,7 @@ def write_plan(settings: Settings, plan_id: str, **fields: Any) -> Path:
 
 def test_orphaned_generating_plan_is_reconciled_on_startup(settings: Settings) -> None:
     """A plan left 'generating' by a previous process (the reported bug)."""
-    path = write_plan(settings, "plan-old", status="generating", chaos_plan=None)
+    path = write_plan(settings, "plan-old", status="generating", test_plan=None)
     own_tmp = path.parent / "plan-old.json.0cbc8eb3.tmp"
     own_tmp.write_text("{}", encoding="utf-8")
     other_tmp = path.parent / "plan-other.json.0cbc8eb3.tmp"   # belongs to another plan
@@ -114,7 +114,7 @@ def test_orphaned_generating_plan_is_reconciled_on_startup(settings: Settings) -
     plan = client.get("/api/plans/plan-old").json()
     assert plan["status"] == "failed"
     assert plan["failure_reason"] == "orphaned_generation"
-    assert "interrupted" in plan["error"] and "no active Planner Agent job" in plan["error"]
+    assert "interrupted" in plan["error"] and "no active Resilience Planning Agent job" in plan["error"]
     assert not own_tmp.exists()
     assert other_tmp.exists() and unrelated.exists()            # never touched
     assert client.get("/api/plans/plan-done").json()["status"] == "draft"
@@ -157,7 +157,7 @@ def test_active_generation_is_not_marked_failed(
     fake.release.set()
     assert wait_job(client, job_id)["status"] == "completed"
     plan = client.get(f"/api/plans/{plan_id}").json()
-    assert plan["status"] == "draft" and plan["chaos_plan"]["experiments"]
+    assert plan["status"] == "draft" and plan["test_plan"]["experiments"]
 
 
 # ── 3. failure is persisted ─────────────────────────────────
@@ -231,7 +231,7 @@ def test_cancel_stops_generation_and_cleans_its_temp_files(
     assert fake.finished.wait(5)
     time.sleep(0.1)
     plan = client.get(f"/api/plans/{plan_id}").json()
-    assert plan["status"] == "cancelled" and plan["chaos_plan"] is None
+    assert plan["status"] == "cancelled" and plan["test_plan"] is None
     assert client.get(f"/api/jobs/{job_id}").json()["status"] == "cancelled"
     assert client.post(f"/api/plans/{plan_id}/approve").status_code == 409
 
@@ -258,7 +258,7 @@ def test_cancel_after_generation_completed_is_rejected(
     assert wait_job(client, job_id)["status"] == "completed"
     assert client.post(f"/api/plans/{plan_id}/cancel").status_code == 409
     plan = client.get(f"/api/plans/{plan_id}").json()
-    assert plan["status"] == "draft" and plan["chaos_plan"]["experiments"]
+    assert plan["status"] == "draft" and plan["test_plan"]["experiments"]
 
 
 def test_cancel_validates_ids(client: TestClient) -> None:
@@ -315,7 +315,7 @@ def test_completed_and_abandoned_plans_can_be_deleted(
 
 
 def test_orphaned_generating_plan_can_be_deleted(settings: Settings) -> None:
-    write_plan(settings, "plan-orphan", status="generating", chaos_plan=None)
+    write_plan(settings, "plan-orphan", status="generating", test_plan=None)
     client = TestClient(create_app(settings))
     assert client.delete("/api/plans/plan-orphan").status_code == 200
 

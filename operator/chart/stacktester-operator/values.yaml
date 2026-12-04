@@ -1,7 +1,7 @@
 replicaCount: 1
 
 image:
-  repository: chaos-operator
+  repository: stacktester-operator
   tag: "latest"
   pullPolicy: IfNotPresent
 

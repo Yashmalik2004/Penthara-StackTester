@@ -167,13 +167,14 @@ def test_provider_model_and_usage_are_persisted(tmp_path: Path) -> None:
     assert meta["response_model"] == "gpt-4o-mini-2024-07-18"
     assert meta["usage"] == {"input_tokens": 4500, "output_tokens": 1800, "total_tokens": 6300}
     assert meta["response_id"] == "chatcmpl-abc123"
-    assert meta["prompt_version"] == analyzer.PROMPT_VERSION == "2.0"
+    assert meta["prompt_version"] == analyzer.PROMPT_VERSION == "2.1"
     assert meta["source"] == "dashboard" and meta["status"] == "completed"
     assert meta["validation_status"] == out["validation_status"]
     assert meta["duration_seconds"] >= meta["llm_duration_seconds"] >= 0
     assert out["generated_at"] == meta["generated_at"]
     header = Path(out["report_path"]).read_text(encoding="utf-8").splitlines()[:3]
-    assert header[2].startswith("_Analyzer: openai/gpt-4o-mini · temperature 0.3 · prompt v2.0")
+    assert header[2].startswith(
+        f"_Analyzer: openai/gpt-4o-mini · temperature 0.3 · prompt v{analyzer.PROMPT_VERSION}")
 
 
 def test_token_usage_from_legacy_token_usage_field() -> None:

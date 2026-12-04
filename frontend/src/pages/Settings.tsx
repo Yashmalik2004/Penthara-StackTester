@@ -28,7 +28,7 @@ export default function Settings() {
                 {d.openai_api_key_configured ? <Badge tone="good">Configured</Badge> : <Badge tone="warn">Not set</Badge>}
               </Item>
               <Item k="Planner model">{d.planner_model}</Item>
-              <div className="pt-1 text-[11px] font-semibold uppercase tracking-wide text-ink-3">Chaos Analyzer Agent</div>
+              <div className="pt-1 text-[11px] font-semibold uppercase tracking-wide text-ink-3">Resilience Analysis Agent</div>
               <Item k="Analyzer provider" env={a.env_vars.provider}>{a.provider} <SourceTag value={a.sources.provider} /></Item>
               <Item k="Analyzer model" env={a.env_vars.model}><Mono>{a.model ?? "—"}</Mono> <SourceTag value={a.sources.model} /></Item>
               <Item k="Analyzer temperature" env={a.env_vars.temperature}>{a.temperature ?? "—"} <SourceTag value={a.sources.temperature} /></Item>

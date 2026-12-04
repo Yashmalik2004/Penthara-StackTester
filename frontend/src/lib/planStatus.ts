@@ -17,7 +17,7 @@ export interface PlanStatusInfo {
 }
 
 export const PLAN_STATUS: Record<PlanStatus, PlanStatusInfo> = {
-  generating: { label: "Generating", hint: "The Planner Agent is generating this plan.", tone: "accent" },
+  generating: { label: "Generating", hint: "The Resilience Planning Agent is generating this plan.", tone: "accent" },
   draft: { label: "Draft", hint: "Generation completed. Review and approve the plan.", tone: "neutral" },
   approved: { label: "Approved", hint: "Generation completed and the plan is approved.", tone: "good" },
   executed: { label: "Executed", hint: "Generation completed and the plan has been executed.", tone: "accent" },
@@ -29,7 +29,7 @@ export function planStatusInfo(status: string): PlanStatusInfo {
   return PLAN_STATUS[status as PlanStatus] ?? { label: status, hint: "", tone: "neutral" };
 }
 
-/** True once the Planner Agent finished successfully (draft, approved or executed). */
+/** True once the Resilience Planning Agent finished successfully (draft, approved or executed). */
 export function isGenerated(status: string): boolean {
   return status === "draft" || status === "approved" || status === "executed";
 }

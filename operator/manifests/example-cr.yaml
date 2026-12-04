@@ -1,8 +1,8 @@
 # ── Mode 1: Planner-driven (LLM generates experiments from docker-compose) ──
-apiVersion: chaos.agent.io/v1alpha1
-kind: ChaosExperiment
+apiVersion: resilience.stacktester.io/v1alpha1
+kind: ResilienceTest
 metadata:
-  name: full-chaos-run
+  name: full-resilience-run
   namespace: default
 spec:
   composeConfigMapRef: my-compose-config
@@ -14,11 +14,11 @@ spec:
   dryRun: false
   targetNamespace: default
   targetPodSelector:
-    app: chaos-test-api
+    app: stacktester-api
 ---
 # ── Mode 2: Inline experiments (skip planner, execute directly) ──
-apiVersion: chaos.agent.io/v1alpha1
-kind: ChaosExperiment
+apiVersion: resilience.stacktester.io/v1alpha1
+kind: ResilienceTest
 metadata:
   name: redis-latency-test
   namespace: default
@@ -48,4 +48,4 @@ spec:
   healthcheckUrl: "http://api:8000/health"
   targetNamespace: default
   targetPodSelector:
-    app: chaos-test-api
+    app: stacktester-api

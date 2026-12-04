@@ -1,4 +1,4 @@
-"""Chaos Analyzer Agent — evidence-grounded RCA for one experiment.
+"""Resilience Analysis Agent — evidence-grounded RCA for one experiment.
 
 Pipeline (``analyze_experiment``):
 1. Evidence (deterministic, ``stacktester.evidence``): experiment timeline, service
@@ -31,7 +31,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from stacktester import evidence as evidence_mod
 from stacktester import llm_config, rca_validation
 from stacktester.metrics import ExperimentMetrics
-from stacktester.models import ChaosExperiment
+from stacktester.models import ResilienceTest
 from stacktester.resilience import ResilienceAssessment
 
 logger = logging.getLogger("stacktester.analyzer")
@@ -41,12 +41,12 @@ COMPOSE_SERVICES = evidence_mod.COMPOSE_SERVICES
 REPORTS_DIR = Path("reports")
 
 # Bump whenever RCA_SYSTEM_PROMPT or the evidence layout sent to the LLM changes.
-PROMPT_VERSION = "2.0"
+PROMPT_VERSION = "2.1"
 
 
 RCA_SYSTEM_PROMPT = """\
 You are an experienced Site Reliability Engineer (SRE) performing Root Cause
-Analysis (RCA) on a chaos engineering experiment.
+Analysis (RCA) on a resilience test.
 
 You will receive a structured evidence package for ONE experiment:
 1. Injected fault configuration (target service, fault type, parameters, duration).
@@ -453,7 +453,7 @@ def collect_docker_logs(
 
 # ── LLM input ────────────────────────────────────────────────
 
-def _experiment_description(experiment: ChaosExperiment) -> str:
+def _experiment_description(experiment: ResilienceTest) -> str:
     params = evidence_mod.fault_configuration(experiment)["parameters"]
     params_str = (", ".join(f"{k}={v}" for k, v in params.items())
                   if isinstance(params, dict) else params)
@@ -509,7 +509,7 @@ def _logs_block(service_logs: dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
-def build_user_message(experiment: ChaosExperiment, result: dict[str, Any],
+def build_user_message(experiment: ResilienceTest, result: dict[str, Any],
                        evidence: dict[str, Any], table: str) -> str:
     """Render the structured evidence object as the LLM's input (every part of it)."""
     metrics = extract_metrics(result)
@@ -602,7 +602,7 @@ def _as_log_evidence(logs: Any) -> evidence_mod.LogEvidence | None:
 
 
 def generate_rca_detailed(
-    experiment: ChaosExperiment,
+    experiment: ResilienceTest,
     result: dict[str, Any],
     logs: Any,
     model: Any | None = None,
@@ -644,7 +644,7 @@ def generate_rca_detailed(
 
 
 def generate_rca(
-    experiment: ChaosExperiment,
+    experiment: ResilienceTest,
     result: dict[str, Any],
     logs: Any,
     model: Any | None = None,
@@ -741,7 +741,7 @@ def _metadata(config: llm_config.AnalyzerLLMConfig | None, *, source: str, statu
 
 
 def analyze_experiment(
-    experiment: ChaosExperiment,
+    experiment: ResilienceTest,
     result: dict[str, Any],
     model: Any | None = None,
     compose_project_dir: str | None = None,
@@ -819,7 +819,7 @@ def analyze_experiment(
     return record
 
 
-def _failure(experiment: ChaosExperiment, exc: BaseException,
+def _failure(experiment: ResilienceTest, exc: BaseException,
              config: llm_config.AnalyzerLLMConfig | None, source: str,
              started: datetime, t0: float) -> AnalysisFailed:
     message = llm_config.describe_error(exc, config)

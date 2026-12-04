@@ -8,7 +8,7 @@
 
 Live progress comes from two places: LangGraph node updates (results/analyses
 as each node completes) and the executor's own log lines, captured per job
-thread. No chaos logic is re-implemented here.
+thread. No resilience-test logic is re-implemented here.
 """
 from __future__ import annotations
 
@@ -169,7 +169,7 @@ class JobManager:
                 job_status, job_error = (job["status"], job["error"]) if job else (None, None)
             since = plan.get("generation_started_at") or plan.get("created_at") or "unknown time"
             if job is None:
-                reason = ("Plan generation was interrupted: no active Planner Agent job owns this "
+                reason = ("Plan generation was interrupted: no active Resilience Planning Agent job owns this "
                           f"plan (generation started {since}; the control-plane server was "
                           "restarted or stopped before it finished).")
             elif job_status == "failed":
@@ -361,7 +361,7 @@ class JobManager:
             result = box["result"]
             if result.get("error"):
                 raise RuntimeError(result["error"])
-            chaos_plan = jsonable(result["chaos_plan"])
+            test_plan = jsonable(result["test_plan"])
         except Exception as exc:
             msg = f"{type(exc).__name__}: {exc}"
             plan, applied = self.store.transition_plan(
@@ -374,7 +374,7 @@ class JobManager:
             self.store.log_activity("planner", "generate_plan", "failed", msg, {"plan_id": plan_id})
             raise
         plan, applied = self.store.transition_plan(
-            plan_id, {"generating"}, job_id=job_id, status="draft", chaos_plan=chaos_plan,
+            plan_id, {"generating"}, job_id=job_id, status="draft", test_plan=test_plan,
             error=None, updated_at=utc_now(),
         )
         if not applied:
@@ -383,7 +383,7 @@ class JobManager:
                 self._finish_cancelled(job, plan_id)
                 return
             raise RuntimeError("Plan was changed or deleted during generation; result discarded.")
-        n = len(chaos_plan.get("experiments") or [])
+        n = len(test_plan.get("experiments") or [])
         self.store.log_activity("planner", "generate_plan", "completed",
                                 f"{n} experiment(s) proposed", {"plan_id": plan_id})
 
@@ -508,7 +508,7 @@ class JobManager:
 
     def _run_analysis(self, job: dict[str, Any], run_id: str, experiment_id: str) -> None:
         from stacktester.analyzer import AnalysisFailed, analyze_experiment
-        from stacktester.models import ChaosExperiment
+        from stacktester.models import ResilienceTest
 
         run = self.store.get_run(run_id)
         if run is None:
@@ -525,7 +525,7 @@ class JobManager:
         try:
             # Same model factory (stacktester.llm_config) as the executor's analysis.
             analysis = analyze_experiment(
-                experiment=ChaosExperiment(**config),
+                experiment=ResilienceTest(**config),
                 result=result,
                 compose_project_dir=str(self.s.project_root),
                 reports_dir=self.s.reports_dir,

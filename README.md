@@ -15,7 +15,7 @@
 
 Distributed applications can remain technically healthy while slow or unavailable dependencies cause user-facing latency and errors. Reproducing those failures by hand is repetitive, and without consistent observations it is hard to distinguish the impact of a fault from normal variation.
 
-StackTester is an AI-powered infrastructure resilience and chaos-testing platform for Docker Compose stacks. Its Planner Agent inspects Compose services and dependencies and proposes structured experiments. A deterministic executor applies network faults through Toxiproxy, actively probes the application before, during, and after each fault, and records health and recovery evidence. Python modules calculate performance metrics and resilience scores. The Analyzer Agent uses those observations, metrics, health checks, and recent logs to produce an RCA report.
+StackTester is an AI-powered infrastructure resilience testing platform for Docker Compose stacks. Its Resilience Planning Agent inspects Compose services and dependencies and proposes structured experiments. A deterministic executor applies network faults through Toxiproxy, actively probes the application before, during, and after each fault, and records health and recovery evidence. Python modules calculate performance metrics and resilience scores. The Resilience Analysis Agent uses those observations, metrics, health checks, and recent logs to produce an RCA report.
 
 The LLMs assist with experiment planning and explanatory analysis. Fault injection, observation, metric calculation, and scoring are implemented as deterministic Python logic. This repository is a local prototype, not a production deployment or a validated industry scoring standard.
 
@@ -23,7 +23,7 @@ The LLMs assist with experiment planning and explanatory analysis. Fault injecti
 
 ### AI-powered experiment planning
 - Parses Docker Compose service definitions and builds service-role and dependency context.
-- Uses LangGraph and OpenAI structured output to generate a Pydantic-validated `ChaosPlan` with rationale, expected impact, risk, and rollback fields.
+- Uses LangGraph and OpenAI structured output to generate a Pydantic-validated `ResilienceTestPlan` with rationale, expected impact, risk, and rollback fields.
 - Supports latency, partition, bandwidth, timeout, and slicer faults.
 - Gives the LLM a description of how each fault behaves in this stack, then runs a deterministic review that adds warnings (never changes values) when a hypothesis contradicts those semantics, for example "cache misses" from a bandwidth limit.
 
@@ -51,21 +51,25 @@ The LLMs assist with experiment planning and explanatory analysis. Fault injecti
 - Includes evidence, unavailable-dimension reasons, warnings, and classification overrides in each assessment.
 
 ### AI-powered root cause analysis
-- Supplies the experiment, structured metrics, grouped probe errors, health response, resilience assessment, and recent Docker Compose logs to the Analyzer Agent.
+- Supplies the experiment, structured metrics, grouped probe errors, health response, resilience assessment, and recent Docker Compose logs to the Resilience Analysis Agent.
 - Generates an RCA report with observed facts, supported conclusions, hypotheses, severity, confidence, and recommendations.
 - Inserts the performance and resilience tables from Python-calculated values; the surrounding narrative is LLM-generated and should be reviewed.
 
 ## 4. Architecture
 
-StackTester has two independent LLM agents. The executor is deterministic infrastructure orchestration, not a third AI agent. The execution graph invokes the Analyzer Agent after each experiment, but applying faults, probing, computing metrics, and scoring do not use an LLM.
+StackTester has two independent LLM agents, the Resilience Planning Agent and the Resilience Analysis Agent. Between them, the Resilience Test Executor is deterministic infrastructure orchestration, not a third AI agent. The execution graph invokes the Resilience Analysis Agent after each experiment, but applying faults, probing, computing metrics, and scoring do not use an LLM.
 
-### StackTester Planner Agent
+### Resilience Planning Agent
 
-The Planner Agent parses a Compose document, summarizes service roles and dependency edges, and asks an LLM for a structured experiment plan. It uses `gpt-4o-mini` by default.
+The Resilience Planning Agent parses a Compose document, summarizes service roles and dependency edges, and asks an LLM for a structured experiment plan. It uses `gpt-4o-mini` by default.
 
-### StackTester Analyzer Agent
+### Resilience Test Executor
 
-The Analyzer Agent receives a structured evidence package for one experiment: the experiment timeline, metrics per stage, health checks, circuit-breaker evidence, grouped probe errors, the deterministic resilience assessment, and service logs restricted to the experiment's own time window (`docker compose logs --since/--until`, prioritised per service so errors from every service are kept). It makes one LLM call (prompt version 2.0) and produces an evidence-guided Markdown RCA. Python replaces the report's numeric tables with the values calculated by the metrics and scoring modules.
+The Resilience Test Executor (`stacktester/executor.py`) runs an approved resilience test plan: pre-flight checks, baseline probes, fault injection through Toxiproxy, during-fault probes, cleanup, recovery observation and scoring. It does not call an LLM except to hand each finished test to the Resilience Analysis Agent.
+
+### Resilience Analysis Agent
+
+The Resilience Analysis Agent receives a structured evidence package for one experiment: the experiment timeline, metrics per stage, health checks, circuit-breaker evidence, grouped probe errors, the deterministic resilience assessment, and service logs restricted to the experiment's own time window (`docker compose logs --since/--until`, prioritised per service so errors from every service are kept). It makes one LLM call (prompt version 2.1) and produces an evidence-guided Markdown RCA. Python replaces the report's numeric tables with the values calculated by the metrics and scoring modules.
 
 After generation, a rule-based validator (no extra LLM call) checks the narrative against the evidence: experiment ID, target, fault type, classification, scores, recovery status, success/error rates, unsupported numbers, unsupported service-failure claims and required sections. The result is `passed`, `passed_with_warnings` or `failed`; the text is never rewritten to hide a contradiction. Each RCA stores its provenance (provider, model, temperature, prompt version, duration, token usage and response ID when the provider returns them, source and validation status), shown in the dashboard's Analyzer information panel. Reports generated before this are shown as legacy reports without metadata. New report files never overwrite an existing file with the same experiment ID.
 
@@ -73,8 +77,8 @@ After generation, a rule-based validator (no extra LLM call) checks the narrativ
 flowchart LR
     Compose[docker-compose.yml] --> Parser[Compose parser]
     Parser --> Graph[Services and dependency graph]
-    Graph --> Planner[StackTester Planner Agent<br/>LangGraph + LLM]
-    Planner --> Plan[Validated ChaosPlan]
+    Graph --> Planner[Resilience Planning Agent<br/>LangGraph + LLM]
+    Planner --> Plan[Validated ResilienceTestPlan]
 
     Plan --> Baseline[Baseline PUT/GET probes]
     Baseline --> Fault[Inject Toxiproxy fault]
@@ -84,7 +88,7 @@ flowchart LR
     Recovery --> Metrics[Deterministic metrics]
     Metrics --> Score[Deterministic resilience score]
     Score --> Evidence[Metrics + observations<br/>+ health + logs]
-    Evidence --> Analyzer[StackTester Analyzer Agent<br/>LLM RCA]
+    Evidence --> Analyzer[Resilience Analysis Agent<br/>LLM RCA]
     Analyzer --> Report[Markdown RCA report]
 
     subgraph LocalStack[Docker Compose test stack]
@@ -112,7 +116,7 @@ For each experiment in the plan's `execution_order`, the implementation performs
 
 1. Parse the Docker Compose YAML.
 2. Identify services, roles, and dependency relationships.
-3. Generate a structured experiment plan with the Planner Agent.
+3. Generate a structured experiment plan with the Resilience Planning Agent.
 4. Pre-flight: wait out the cooldown since the previous fault's cleanup, remove leftover StackTester toxics on the target, and wait (up to 30 seconds) until `/health` is healthy with no open circuit breaker. The snapshot is stored as `baseline_health`. On timeout the experiment still runs, with a `preflight_warning`.
 5. Collect three baseline PUT/GET probe cycles for supported targets.
 6. Inject the toxic, or disable the proxy for a partition.
@@ -122,7 +126,7 @@ For each experiment in the plan's `execution_order`, the implementation performs
 10. Observe recovery when injection succeeded: probe every two seconds until two consecutive healthy cycles, or until the 30-second window ends. The window is longer than the demo API's 15-second circuit-breaker timeout.
 11. Calculate stage metrics and recovery status/time.
 12. Assess resilience from the collected measurements and health data.
-13. Collect recent Docker Compose logs and generate the RCA with the Analyzer Agent.
+13. Collect recent Docker Compose logs and generate the RCA with the Resilience Analysis Agent.
 
 After the last experiment, a final sweep verifies every Toxiproxy instance (`cleanup_audit` in the report). If injection fails, during-fault and recovery observations are skipped, cleanup is still attempted, and the assessment is `NOT_APPLICABLE`. Active application probes currently support only Redis and PostgreSQL; other fault targets are not actively probed.
 
@@ -165,14 +169,14 @@ The overall score is the weighted mean of available dimensions, re-normalized by
 ├── api/                      # FastAPI test service and container build
 │   └── app/                  # Endpoints, settings, circuit breaker
 ├── stacktester/              # Python package
-│   ├── planner.py            # Planner Agent graph
+│   ├── planner.py            # Resilience Planning Agent graph
 │   ├── compose_parser.py     # Compose services and dependency graph
 │   ├── models.py             # Plan, experiment, service, and fault models
 │   ├── executor.py           # Fault execution, observations, orchestration
 │   ├── probe.py              # Active application PUT/GET probes
 │   ├── metrics.py            # Stage metrics and recovery calculations
 │   ├── resilience.py         # Deterministic scoring and classification
-│   ├── analyzer.py           # Analyzer Agent and RCA report generation
+│   ├── analyzer.py           # Resilience Analysis Agent and RCA report generation
 │   ├── client.py             # Toxiproxy REST client
 │   ├── scenarios.py          # Scripted fault scenarios
 │   └── server/               # Dashboard control-plane API (FastAPI)
@@ -235,7 +239,7 @@ The Compose file uses the development PostgreSQL credentials `chaos`/`chaos`; th
 docker compose up -d --build
 ```
 
-### Run the Planner Agent
+### Run the Resilience Planning Agent
 
 With `OPENAI_API_KEY` set:
 
@@ -244,9 +248,9 @@ python run_planner.py
 python run_planner.py path\to\docker-compose.yml
 ```
 
-The default reads `docker-compose.yml`; both forms print a plan and write `chaos_plan.json` in the current directory.
+The default reads `docker-compose.yml`; both forms print a plan and write `resilience_test_plan.json` in the current directory. When no plan path is given, `run_executor.py` falls back to a plan file saved by an earlier version under its previous name if `resilience_test_plan.json` does not exist.
 
-### Run experiments and the Analyzer Agent
+### Run experiments and the Resilience Analysis Agent
 
 ```powershell
 python run_executor.py
@@ -254,7 +258,7 @@ python run_executor.py
 
 Optional flags: `--cooldown SECONDS` (default 20), `--recovery-window SECONDS` (default 30), `--preflight-timeout SECONDS` (default 30) and `--bandwidth-payload BYTES` (default 4096, `0` to disable).
 
-The executor reads `chaos_plan.json`, runs the experiments, then invokes the Analyzer Agent for each result. There is no separate Analyzer CLI. Execution reports are written to `execution_report.json`; RCA Markdown is written under `reports/`.
+The executor reads `resilience_test_plan.json`, runs the experiments, then invokes the Resilience Analysis Agent for each result. There is no separate Analyzer CLI. Execution reports are written to `execution_report.json`; RCA Markdown is written under `reports/`.
 
 ### Run a custom experiment plan
 
@@ -319,7 +323,7 @@ python demo.py
 pytest -q
 ```
 
-`demo.py` uses the Toxiproxy client and predefined scenarios; it does not call the Planner Agent.
+`demo.py` uses the Toxiproxy client and predefined scenarios; it does not call the Resilience Planning Agent.
 
 ## 12. Example Experiment
 
@@ -371,7 +375,7 @@ The requests succeeded, but the significant measured latency increase reduced th
 
 | Output | Location | Contents |
 |---|---|---|
-| Generated experiment plan | `chaos_plan.json` | Validated plan emitted by the Planner CLI. |
+| Generated experiment plan | `resilience_test_plan.json` | Validated plan emitted by the Planner CLI. |
 | Execution report | `execution_report.json` | Experiment status, health response, stage observations, injection/cleanup state, metrics, resilience assessment, and timings. |
 | RCA report | `reports/stacktester_report_<experiment_id>.md` | Eleven-section report with measured tables and LLM narrative. |
 
@@ -398,6 +402,7 @@ The test suites cover probes (including deadlines and payload size), executor st
 - Active probes support only Redis and PostgreSQL. Other fault targets do not receive active application probes.
 - Probe keys remain in the data stores because the demo API has no delete endpoint.
 - RCA prose is LLM-generated and not independently verified. Collected Docker logs are recent lines, not filtered to the experiment time window.
+- The inherited Kubernetes operator uses the `ResilienceTest` custom resource (`resilience.stacktester.io/v1alpha1`) and the `stacktester-operator` Helm chart. Custom resources created under the operator's previous API group are not migrated automatically and must be recreated.
 - The inherited Kubernetes operator and Helm assets have not been revalidated after the probing, metrics, and scoring work. The operator does not pass `api_base_url` to the executor, so in-cluster probes would use the executor's localhost default.
 - Scoring weights and thresholds are initial project rules. The default local database credentials are not production credentials.
 - The dashboard has no authentication and is intended for local use only. Job progress and logs are held in memory; a run interrupted by an API restart is marked `interrupted` and its fault cleanup should be checked on the Infrastructure page. Execution stage tracking is derived from executor log messages.

@@ -183,7 +183,7 @@ def test_planner_job_generates_plan_then_approve_and_execute(
     class FakePlannerGraph:
         def invoke(self, state: dict[str, Any]) -> dict[str, Any]:
             assert "services:" in state["compose_raw"]
-            return {"chaos_plan": plan}
+            return {"test_plan": plan}
 
     monkeypatch.setattr(planner_mod, "build_planner_graph", lambda: FakePlannerGraph())
     fake_exec = FakeExecutorGraph()
@@ -196,7 +196,7 @@ def test_planner_job_generates_plan_then_approve_and_execute(
     assert job["status"] == "completed"
     plan_id = r["plan"]["plan_id"]
     stored = client.get(f"/api/plans/{plan_id}").json()
-    assert stored["status"] == "draft" and stored["chaos_plan"]["experiments"][0]["latency_ms"] == 300
+    assert stored["status"] == "draft" and stored["test_plan"]["experiments"][0]["latency_ms"] == 300
 
     assert client.post(f"/api/plans/{plan_id}/execute").status_code == 409  # not approved yet
     assert client.post(f"/api/plans/{plan_id}/approve").json()["status"] == "approved"
@@ -228,7 +228,7 @@ def test_approve_rejects_plan_with_unmapped_target(
 
     class G:
         def invoke(self, state: dict[str, Any]) -> dict[str, Any]:
-            return {"chaos_plan": plan}
+            return {"test_plan": plan}
 
     monkeypatch.setattr(planner_mod, "build_planner_graph", lambda: G())
     r = client.post("/api/planner/analyze", json={"compose_yaml": "services:\n  a: {}\n"}).json()
@@ -524,18 +524,49 @@ def test_plan_detail_includes_review_warnings_without_rewriting(
 ) -> None:
     plans = settings.data_dir / "plans"
     plans.mkdir(parents=True)
-    chaos_plan = {"summary": "s", "total_experiments": 1, "execution_order": ["b1"], "warnings": [],
-                  "experiments": [{"experiment_id": "b1", "target_service": "redis",
-                                   "fault_type": "bandwidth", "duration_seconds": 30,
-                                   "rationale": "r", "expected_impact": "more cache misses",
-                                   "risk_level": "medium", "rollback": "remove", "rate_kb": 10}]}
-    record = {"plan_id": "plan-r", "status": "draft", "created_at": "t", "chaos_plan": chaos_plan}
+    test_plan = {"summary": "s", "total_experiments": 1, "execution_order": ["b1"], "warnings": [],
+                 "experiments": [{"experiment_id": "b1", "target_service": "redis",
+                                  "fault_type": "bandwidth", "duration_seconds": 30,
+                                  "rationale": "r", "expected_impact": "more cache misses",
+                                  "risk_level": "medium", "rollback": "remove", "rate_kb": 10}]}
+    record = {"plan_id": "plan-r", "status": "draft", "created_at": "t", "test_plan": test_plan}
     (plans / "plan-r.json").write_text(json.dumps(record), encoding="utf-8")
     before = (plans / "plan-r.json").read_bytes()
     body = client.get("/api/plans/plan-r").json()
     assert any("cache misses" in w for w in body["review_warnings"])
-    assert body["chaos_plan"]["warnings"] == []
+    assert body["test_plan"]["warnings"] == []
     assert (plans / "plan-r.json").read_bytes() == before
+
+
+def test_plan_records_from_earlier_versions_load_under_the_current_key(
+    client: TestClient, settings: Settings,
+) -> None:
+    """Plan files written before the terminology migration keep working and are not rewritten."""
+    from stacktester.server.store import LEGACY_PLAN_KEY, PLAN_KEY
+
+    plans = settings.data_dir / "plans"
+    plans.mkdir(parents=True)
+    body = {"summary": "s", "total_experiments": 1, "execution_order": ["l1"], "warnings": [],
+            "experiments": [{"experiment_id": "l1", "target_service": "redis",
+                             "fault_type": "latency", "duration_seconds": 30, "rationale": "r",
+                             "expected_impact": "slower reads", "risk_level": "low",
+                             "rollback": "remove", "latency_ms": 200}]}
+    record = {"plan_id": "plan-legacy", "status": "draft", "created_at": "t", LEGACY_PLAN_KEY: body}
+    path = plans / "plan-legacy.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    before = path.read_bytes()
+
+    detail = client.get("/api/plans/plan-legacy").json()
+    assert detail[PLAN_KEY]["experiments"][0]["experiment_id"] == "l1"
+    assert LEGACY_PLAN_KEY not in detail
+    listed = {p["plan_id"]: p for p in client.get("/api/plans").json()}
+    assert listed["plan-legacy"]["total_experiments"] == 1
+    assert path.read_bytes() == before  # reading never rewrites the stored file
+
+    assert client.post("/api/plans/plan-legacy/approve").status_code == 200
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["status"] == "approved" and stored[PLAN_KEY] == body
+    assert LEGACY_PLAN_KEY not in stored
 
 
 # ── Analyzer provenance, validation and configuration ───────

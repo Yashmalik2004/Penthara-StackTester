@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Entry point: feed a docker-compose.yml to the LangGraph chaos planner.
+Entry point: feed a docker-compose.yml to the LangGraph Resilience Planning Agent.
 
 Usage:
     export OPENAI_API_KEY="sk-..."
@@ -41,14 +41,14 @@ def main() -> None:
         log.error("Planner failed: %s", result["error"])
         sys.exit(1)
 
-    plan = result["chaos_plan"]
+    plan = result["test_plan"]
     print("\n" + "=" * 70)
     print("  STACKTESTER EXPERIMENT PLAN")
     print("=" * 70)
     print(json.dumps(plan, indent=2, ensure_ascii=False))
 
     # Also write to file for later use
-    out_path = Path("chaos_plan.json")
+    out_path = Path("resilience_test_plan.json")
     out_path.write_text(json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8")
     log.info("Plan written to %s", out_path)
 

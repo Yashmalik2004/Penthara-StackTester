@@ -24,7 +24,7 @@ from pydantic import ValidationError
 
 from stacktester.analyzer import REQUIRED_SECTIONS, missing_sections
 from stacktester.llm_config import settings_view as analyzer_settings_view
-from stacktester.models import ChaosExperiment, ChaosPlan, FaultType
+from stacktester.models import ResilienceTest, ResilienceTestPlan, FaultType
 from stacktester.planner import review_plan
 from stacktester.probe import PROBE_ENDPOINTS
 from stacktester.server.config import Settings, load_settings
@@ -43,6 +43,7 @@ from stacktester.server.schemas import (
 )
 from stacktester.server.store import (
     LEGACY_RUN_ID,
+    REPORT_PREFIXES,
     Store,
     is_safe_id,
     new_id,
@@ -103,11 +104,11 @@ def _critical(graph: dict[str, Any]) -> list[str]:
 
 # ── Plan validation before execution ─────────────────────────
 
-def validate_plan_for_execution(plan: dict[str, Any], settings: Settings) -> ChaosPlan:
+def validate_plan_for_execution(plan: dict[str, Any], settings: Settings) -> ResilienceTestPlan:
     try:
-        model = ChaosPlan(**plan)
+        model = ResilienceTestPlan(**plan)
     except ValidationError as exc:
-        raise HTTPException(422, f"Plan does not match the ChaosPlan model: {exc.errors()[:3]}") from exc
+        raise HTTPException(422, f"Plan does not match the ResilienceTestPlan model: {exc.errors()[:3]}") from exc
     ids = {e.experiment_id for e in model.experiments}
     problems = []
     for exp in model.experiments:
@@ -133,7 +134,7 @@ def _rca_for(store: Store, run: dict[str, Any], experiment_id: str) -> dict[str,
     if analysis:
         return {**analysis, "report_id": record_id(run["run_id"], experiment_id), "kind": "run"}
     if run.get("source") == "legacy":
-        for prefix in ("stacktester_report_", "chaos_report_"):
+        for prefix in REPORT_PREFIXES:
             path = store.report_file(f"{prefix}{experiment_id}.md")
             if path:
                 text = path.read_text(encoding="utf-8")
@@ -269,7 +270,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @api.get("/catalog")
     def catalog() -> dict[str, Any]:
-        fields = ChaosExperiment.model_fields
+        fields = ResilienceTest.model_fields
         return {
             "targets": [
                 {"name": t, "toxiproxy_api": url, "probe_endpoint": PROBE_ENDPOINTS.get(t)}
@@ -364,7 +365,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "plan_id": plan_id, "source": "planner", "status": "generating",
             "filename": body.filename or "docker-compose.yml",
             "created_at": now, "updated_at": now,
-            "approved_at": None, "run_ids": [], "error": None, "chaos_plan": None,
+            "approved_at": None, "run_ids": [], "error": None, "test_plan": None,
             "generation_job_id": job["job_id"], "generation_started_at": now,
             "compose_yaml": raw, **infra,
         }
@@ -386,7 +387,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         jobs.reconcile_plans()
         return [{k: p.get(k) for k in ("plan_id", "status", "filename", "created_at", "approved_at",
                                        "run_ids", "error", "updated_at")}
-                | {"total_experiments": len(((p.get("chaos_plan") or {}).get("experiments")) or []),
+                | {"total_experiments": len(((p.get("test_plan") or {}).get("experiments")) or []),
                    "generation_active": p.get("status") == "generating"
                    and jobs.planner_job_active(p.get("generation_job_id"))}
                 for p in store.list_plans()]
@@ -435,7 +436,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if plan is None:
             raise HTTPException(404, "Plan not found.")
         # Deterministic consistency check, computed on read; the stored plan is unchanged.
-        cp = plan.get("chaos_plan")
+        cp = plan.get("test_plan")
         return {**plan, "review_warnings": review_plan(cp) if isinstance(cp, dict) else []}
 
     @api.post("/plans/{plan_id}/approve")
@@ -443,9 +444,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         plan = store.get_plan(plan_id)
         if plan is None:
             raise HTTPException(404, "Plan not found.")
-        if not plan.get("chaos_plan"):
+        if not plan.get("test_plan"):
             raise HTTPException(409, "The plan has not been generated yet.")
-        validate_plan_for_execution(plan["chaos_plan"], settings)
+        validate_plan_for_execution(plan["test_plan"], settings)
         updated = store.update_plan(plan_id, status="approved", approved_at=utc_now())
         store.log_activity("planner", "approve_plan", "completed", ref={"plan_id": plan_id})
         return updated or plan
@@ -457,13 +458,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(404, "Plan not found.")
         if plan.get("status") not in ("approved", "executed"):
             raise HTTPException(409, "Approve the plan before executing it.")
-        model = validate_plan_for_execution(plan["chaos_plan"], settings)
+        model = validate_plan_for_execution(plan["test_plan"], settings)
         job = _start_run(model, name=f"Planner plan {plan_id}", plan_id=plan_id)
         store.update_plan(plan_id, status="executed", run_ids=[*plan.get("run_ids", []), job["job_id"]])
         return job
 
     # ── experiments ──────────────────────────────────────────
-    def _start_run(model: ChaosPlan, name: str, plan_id: str | None) -> dict[str, Any]:
+    def _start_run(model: ResilienceTestPlan, name: str, plan_id: str | None) -> dict[str, Any]:
         running = jobs.execution_running()
         if running:
             raise HTTPException(409, f"Run {running['job_id']} is still in progress; wait for it to finish.")
@@ -490,7 +491,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         slug = re.sub(r"[^a-z0-9]+", "-", body.name.lower()).strip("-")[:40] or "experiment"
         experiment_id = f"{slug}-{new_id('x').rsplit('-', 1)[1]}"
         params = {p: getattr(body, p) for ps in FAULT_PARAMETERS.values() for p in ps}
-        exp = ChaosExperiment(
+        exp = ResilienceTest(
             experiment_id=experiment_id,
             target_service=body.target_service,
             fault_type=body.fault_type,
@@ -502,7 +503,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                       else "Remove the injected Toxiproxy toxic."),
             **params,
         )
-        plan = ChaosPlan(summary=body.name, total_experiments=1, experiments=[exp],
+        plan = ResilienceTestPlan(summary=body.name, total_experiments=1, experiments=[exp],
                          execution_order=[experiment_id])
         validate_plan_for_execution(plan.model_dump(mode="json"), settings)
         return _start_run(plan, name=body.name, plan_id=None)

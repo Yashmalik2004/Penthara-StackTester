@@ -34,7 +34,16 @@ from stacktester.server.config import Settings
 LEGACY_RUN_ID = "legacy-execution-report"
 RECORD_SEP = "__"
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_REPORT_FILE = re.compile(r"^(?:stacktester|chaos)_report_(.+)\.md$")
+# ── Backward compatibility with records written before the terminology migration ──
+# Plan records store the Resilience Planning Agent's output under PLAN_KEY. Files
+# written by earlier versions used LEGACY_PLAN_KEY; they are read (never rewritten
+# on load) and exposed under PLAN_KEY so the API contract is the same for both.
+PLAN_KEY = "test_plan"
+LEGACY_PLAN_KEY = "chaos_plan"
+# Report filename prefixes, current first. The legacy prefix only matches report
+# files that already exist on disk; new reports always use the current prefix.
+REPORT_PREFIXES = ("stacktester_report_", "chaos_report_")
+_REPORT_FILE = re.compile(rf"^(?:{'|'.join(map(re.escape, REPORT_PREFIXES))})(.+)\.md$")
 _GENERATED = re.compile(r"^_Generated:\s*(.+?)_\s*$", re.MULTILINE)
 _LOCK = threading.RLock()
 
@@ -107,6 +116,18 @@ def _write_json(path: Path, data: Any) -> None:
         raise
 
 
+def normalize_plan_record(plan: Any) -> Any:
+    """Expose a plan record written by an earlier version under ``PLAN_KEY``.
+
+    Only the in-memory dict is changed; the file on disk is left as it is until
+    the plan's status next changes (approval, execution, ...), when it is saved
+    with the current key.
+    """
+    if isinstance(plan, dict) and PLAN_KEY not in plan and LEGACY_PLAN_KEY in plan:
+        plan[PLAN_KEY] = plan.pop(LEGACY_PLAN_KEY)
+    return plan
+
+
 def plan_temp_pattern(plan_id: str) -> re.Pattern[str]:
     """Temporary files written by ``_write_json`` for exactly this plan."""
     return re.compile(rf"^{re.escape(plan_id)}\.json\.[0-9a-f]{{8}}\.tmp$")
@@ -124,10 +145,10 @@ class Store:
     def get_plan(self, plan_id: str) -> dict[str, Any] | None:
         if not is_safe_id(plan_id):
             return None
-        return _read_json(self.s.plans_dir / f"{plan_id}.json")
+        return normalize_plan_record(_read_json(self.s.plans_dir / f"{plan_id}.json"))
 
     def list_plans(self) -> list[dict[str, Any]]:
-        plans = [p for p in (_read_json(f) for f in self._files(self.s.plans_dir)) if p]
+        plans = [normalize_plan_record(p) for p in (_read_json(f) for f in self._files(self.s.plans_dir)) if p]
         return sorted(plans, key=lambda p: p.get("created_at", ""), reverse=True)
 
     def update_plan(self, plan_id: str, **changes: Any) -> dict[str, Any] | None:

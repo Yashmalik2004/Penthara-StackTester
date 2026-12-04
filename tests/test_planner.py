@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from stacktester import planner
-from stacktester.models import ChaosPlan
+from stacktester.models import ResilienceTestPlan
 from stacktester.planner import FAULT_SEMANTICS, review_plan
 
 
@@ -82,24 +82,27 @@ def test_review_of_the_stored_audited_plan() -> None:
     stored = Path("data/plans/plan-20261203T172623-6915dc.json")
     if not stored.exists():
         pytest.skip("audited plan not present in this checkout")
-    plan = json.loads(stored.read_text(encoding="utf-8"))["chaos_plan"]
-    ChaosPlan(**plan)  # still loads with the current models
+    from stacktester.server.store import PLAN_KEY, normalize_plan_record
+
+    # Written before the terminology migration: read through the compatibility layer.
+    plan = normalize_plan_record(json.loads(stored.read_text(encoding="utf-8")))[PLAN_KEY]
+    ResilienceTestPlan(**plan)  # still loads with the current models
     warnings = review_plan(plan)
     assert any("exp-redis-bandwidth-01" in w and "cache misses" in w for w in warnings)
     assert any("exp-redis-partition-01" in w for w in warnings)
 
 
 class _FakeStructured:
-    def __init__(self, plan: ChaosPlan) -> None:
+    def __init__(self, plan: ResilienceTestPlan) -> None:
         self.plan, self.messages = plan, None
 
-    def invoke(self, messages: list[Any]) -> ChaosPlan:
+    def invoke(self, messages: list[Any]) -> ResilienceTestPlan:
         self.messages = messages
         return self.plan
 
 
 class _FakeModel:
-    def __init__(self, plan: ChaosPlan) -> None:
+    def __init__(self, plan: ResilienceTestPlan) -> None:
         self.structured = _FakeStructured(plan)
 
     def with_structured_output(self, *a: Any, **k: Any) -> _FakeStructured:
@@ -107,11 +110,11 @@ class _FakeModel:
 
 
 def test_generate_node_sends_semantics_and_appends_review_warnings() -> None:
-    plan = ChaosPlan(**_plan(_exp("bandwidth", rate_kb=10, expected_impact="cache misses")))
+    plan = ResilienceTestPlan(**_plan(_exp("bandwidth", rate_kb=10, expected_impact="cache misses")))
     plan.warnings = ["operator note"]
     model = _FakeModel(plan)
     node = planner._make_generate_plan_node(model)  # type: ignore[arg-type]
-    out = node({"graph_summary": "g", "services": {}, "compose_raw": "x"})["chaos_plan"]
+    out = node({"graph_summary": "g", "services": {}, "compose_raw": "x"})["test_plan"]
     assert FAULT_SEMANTICS in model.structured.messages[0].content
     assert out["warnings"][0] == "operator note"
     assert any("cache misses" in w for w in out["warnings"][1:])

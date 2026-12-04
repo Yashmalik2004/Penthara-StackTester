@@ -1,4 +1,4 @@
-"""LangGraph agent that analyzes docker-compose.yml and generates a chaos experiment plan."""
+"""LangGraph agent that analyzes docker-compose.yml and generates a resilience test plan."""
 from __future__ import annotations
 
 import json
@@ -11,7 +11,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph
 
 from stacktester.compose_parser import build_dependency_graph, parse_compose
-from stacktester.models import ChaosPlan, DependencyGraph, ServiceInfo
+from stacktester.models import ResilienceTestPlan, DependencyGraph, ServiceInfo
 
 logger = logging.getLogger("stacktester.planner")
 
@@ -22,7 +22,7 @@ class PlannerState(TypedDict, total=False):
     services: dict[str, Any]
     dependency_graph: dict[str, Any]
     graph_summary: str
-    chaos_plan: dict[str, Any]
+    test_plan: dict[str, Any]
     error: str | None
 
 
@@ -71,7 +71,7 @@ _ENABLE_RE = re.compile(r"\benabl", re.IGNORECASE)
 
 
 def review_plan(plan: Mapping[str, Any]) -> list[str]:
-    """Deterministic consistency check of a ChaosPlan dict against FAULT_SEMANTICS.
+    """Deterministic consistency check of a ResilienceTestPlan dict against FAULT_SEMANTICS.
 
     Returns warning strings only. It never modifies the plan or its values.
     """
@@ -168,18 +168,18 @@ def node_build_graph(state: PlannerState) -> PlannerState:
 
 
 def _make_generate_plan_node(model: ChatOpenAI):
-    """Factory: returns a node function that calls the LLM to produce a chaos plan."""
+    """Factory: returns a node function that calls the LLM to produce a resilience test plan."""
 
     def node_generate_plan(state: PlannerState) -> PlannerState:
-        logger.info("node: generate_chaos_plan (LLM)")
+        logger.info("node: generate_test_plan (LLM)")
         if state.get("error"):
             return {}
 
         system_prompt = """\
-You are a senior chaos engineer. You are given the dependency graph of a \
+You are a senior resilience engineer. You are given the dependency graph of a \
 microservice ensemble running in Docker Compose with toxiproxy sidecars.
 
-Your task: produce a structured chaos experiment plan. Follow these rules:
+Your task: produce a structured resilience test plan. Follow these rules:
 
 1. Target the REAL upstream services (datastores, caches, queues) via their \
    toxiproxy sidecar — not the application itself.
@@ -213,12 +213,12 @@ Your task: produce a structured chaos experiment plan. Follow these rules:
             f"Full service details:\n"
             f"{json.dumps(state['services'], indent=2, default=str)}\n\n"
             f"Raw docker-compose.yml:\n```yaml\n{state['compose_raw']}\n```\n\n"
-            f"Generate a chaos experiment plan."
+            f"Generate a resilience test plan."
         )
 
-        llm_with_schema = model.with_structured_output(ChaosPlan, method="function_calling")
+        llm_with_schema = model.with_structured_output(ResilienceTestPlan, method="function_calling")
 
-        plan: ChaosPlan = llm_with_schema.invoke([
+        plan: ResilienceTestPlan = llm_with_schema.invoke([
             SystemMessage(content=system_prompt),
             HumanMessage(content=user_msg),
         ])
@@ -230,7 +230,7 @@ Your task: produce a structured chaos experiment plan. Follow these rules:
             logger.warning("plan review: %d warning(s)", len(review))
             existing = list(plan_dict.get("warnings") or [])
             plan_dict["warnings"] = existing + [w for w in review if w not in existing]
-        return {"chaos_plan": plan_dict}
+        return {"test_plan": plan_dict}
 
     return node_generate_plan
 
@@ -261,11 +261,11 @@ def build_planner_graph(
 
     workflow.add_node("parse_compose", node_parse_compose)
     workflow.add_node("build_dependency_graph", node_build_graph)
-    workflow.add_node("generate_chaos_plan", _make_generate_plan_node(model))
+    workflow.add_node("generate_test_plan", _make_generate_plan_node(model))
 
     workflow.set_entry_point("parse_compose")
     workflow.add_edge("parse_compose", "build_dependency_graph")
-    workflow.add_edge("build_dependency_graph", "generate_chaos_plan")
-    workflow.add_edge("generate_chaos_plan", END)
+    workflow.add_edge("build_dependency_graph", "generate_test_plan")
+    workflow.add_edge("generate_test_plan", END)
 
     return workflow.compile()

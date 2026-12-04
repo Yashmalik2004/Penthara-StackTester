@@ -1,4 +1,4 @@
-"""Experiment-specific evidence for the Chaos Analyzer Agent.
+"""Experiment-specific evidence for the Resilience Analysis Agent.
 
 Builds, deterministically and without any LLM involvement:
 
@@ -388,7 +388,7 @@ _NORMALISE = [
     (re.compile(r"^\d{4}-\d{2}-\d{2}[ T][\d:,.]+\s*"), ""),           # inner app timestamp
     (re.compile(r"\"time\":\"[^\"]*\""), "\"time\":#"),
     (re.compile(r"\"request_id\":\"[^\"]*\""), "\"request_id\":#"),
-    (re.compile(r"chaosprobe-[\w-]+"), "<probe-key>"),
+    (re.compile(r"\b[a-z]+probe-[\w-]+"), "<probe-key>"),  # probe keys (any prefix version)
     (re.compile(r"probe-[0-9a-f]{8}[\w-]*"), "<value>"),
     (re.compile(r"\b\d+(\.\d+)?\b"), "#"),
 ]

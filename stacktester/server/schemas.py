@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from stacktester.models import FaultType
 
-# Parameters each fault type requires (mirrors ChaosExperiment's typed fields and
+# Parameters each fault type requires (mirrors ResilienceTest's typed fields and
 # the payload mapping in executor._build_toxic_payload).
 FAULT_PARAMETERS: dict[str, list[str]] = {
     FaultType.LATENCY.value: ["latency_ms", "jitter_ms"],
@@ -32,7 +32,7 @@ class ComposeInput(BaseModel):
 
 
 class ExperimentCreate(BaseModel):
-    """One manually configured experiment, executed as a single-experiment ChaosPlan."""
+    """One manually configured experiment, executed as a single-experiment ResilienceTestPlan."""
     name: str = Field(min_length=1, max_length=80)
     target_service: str
     fault_type: FaultType

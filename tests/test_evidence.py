@@ -19,13 +19,13 @@ from stacktester.evidence import (
     parse_timestamp,
     select_log_entries,
 )
-from stacktester.models import ChaosExperiment
+from stacktester.models import ResilienceTest
 
 START = "2026-12-04T05:50:42.053650+00:00"
 END = "2026-12-04T05:51:41.888798+00:00"
 CLEANUP = "2026-12-04T05:51:15.420840+00:00"
 
-EXPERIMENT = ChaosExperiment(
+EXPERIMENT = ResilienceTest(
     experiment_id="exp-db-partition-05", target_service="postgres", fault_type="partition",
     duration_seconds=30, rationale="partition postgres", expected_impact="503s",
     risk_level="high", rollback="re-enable proxy",
@@ -175,9 +175,9 @@ def test_repeated_lines_are_collapsed_with_counts() -> None:
 def test_logs_from_other_experiments_are_excluded() -> None:
     window = experiment_window(make_result())
     docker = FakeDocker({
-        "api": "2026-12-04T05:49:58.000Z INFO: \"PUT /db/chaosprobe-exp-db-timeout-04-aaaa HTTP/1.1\" 503\n"
-               "2026-12-04T05:50:50.000Z INFO: \"PUT /db/chaosprobe-exp-db-partition-05-bbbb HTTP/1.1\" 503\n"
-               "2026-12-04T05:52:30.000Z INFO: \"PUT /kv/chaosprobe-exp-redis-next-06-cccc HTTP/1.1\" 200\n",
+        "api": "2026-12-04T05:49:58.000Z INFO: \"PUT /db/stprobe-exp-db-timeout-04-aaaa HTTP/1.1\" 503\n"
+               "2026-12-04T05:50:50.000Z INFO: \"PUT /db/stprobe-exp-db-partition-05-bbbb HTTP/1.1\" 503\n"
+               "2026-12-04T05:52:30.000Z INFO: \"PUT /kv/stprobe-exp-redis-next-06-cccc HTTP/1.1\" 200\n",
     })
     logs = collect_window_logs(window, services=["api"], runner=docker)
     entries = "\n".join(select_log_entries(logs)["api"]["entries"])
