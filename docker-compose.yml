@@ -1,7 +1,5 @@
 name: stacktester
 
-version: "3.9"
-
 x-toxiproxy-image: &toxiproxy-image
   image: ghcr.io/shopify/toxiproxy:2.9.0
 
@@ -9,6 +7,8 @@ services:
   # ── Data Stores ────────────────────────────────────────────
   redis:
     image: redis:7-alpine
+    volumes:
+      - redis-data:/data
     healthcheck:
       test: [ "CMD", "redis-cli", "ping" ]
       interval: 5s
@@ -21,6 +21,8 @@ services:
       POSTGRES_USER: chaos
       POSTGRES_PASSWORD: chaos
       POSTGRES_DB: chaosdb
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
     healthcheck:
       test: [ "CMD-SHELL", "pg_isready -U chaos -d chaosdb" ]
       interval: 5s
@@ -73,3 +75,8 @@ services:
       interval: 10s
       timeout: 5s
       retries: 3
+
+# ── Named volumes (created as stacktester_redis-data / stacktester_postgres-data) ──
+volumes:
+  redis-data:
+  postgres-data:
