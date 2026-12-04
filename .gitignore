@@ -6,6 +6,7 @@ __pycache__/
 !.env.example
 .venv/
 venv/
+.venv_backup/
 dist/
 *.egg-info/
 .mypy_cache/
@@ -33,3 +34,7 @@ secrets.yaml
 secrets.yml
 .DS_Store
 Thumbs.db
+# Dashboard runtime data and frontend build output
+data/
+frontend/node_modules/
+frontend/dist/
