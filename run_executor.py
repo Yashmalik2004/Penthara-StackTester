@@ -5,15 +5,23 @@ Entry point: execute a chaos plan against the live ensemble.
 Usage:
     python run_executor.py                    # uses ./chaos_plan.json
     python run_executor.py path/to/plan.json  # custom plan
+    python run_executor.py plan.json --cooldown 20 --recovery-window 30 --preflight-timeout 30
 """
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import sys
 from pathlib import Path
 
-from stacktester.executor import build_executor_graph
+from stacktester.executor import (
+    DEFAULT_BANDWIDTH_PROBE_PAYLOAD_BYTES,
+    DEFAULT_COOLDOWN_SECONDS,
+    DEFAULT_PREFLIGHT_TIMEOUT_SECONDS,
+    DEFAULT_RECOVERY_WINDOW_SECONDS,
+    build_executor_graph,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -22,8 +30,33 @@ logging.basicConfig(
 log = logging.getLogger("run_executor")
 
 
+def _non_negative(value: str) -> float:
+    v = float(value)
+    if v < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return v
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Execute a StackTester chaos plan.")
+    ap.add_argument("plan", nargs="?", default="chaos_plan.json", help="plan JSON path")
+    ap.add_argument("--cooldown", type=_non_negative, default=DEFAULT_COOLDOWN_SECONDS,
+                    help="seconds to wait after a fault before the next experiment (default %(default)s)")
+    ap.add_argument("--recovery-window", type=_non_negative, default=DEFAULT_RECOVERY_WINDOW_SECONDS,
+                    help="max seconds to observe recovery after cleanup (default %(default)s)")
+    ap.add_argument("--preflight-timeout", type=_non_negative,
+                    default=DEFAULT_PREFLIGHT_TIMEOUT_SECONDS,
+                    help="max seconds to wait for the app to be ready before each experiment "
+                         "(default %(default)s)")
+    ap.add_argument("--bandwidth-payload", type=int, default=DEFAULT_BANDWIDTH_PROBE_PAYLOAD_BYTES,
+                    help="probe value size in bytes for bandwidth experiments, 0 to disable "
+                         "(default %(default)s)")
+    return ap.parse_args(argv)
+
+
 def main() -> None:
-    plan_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("chaos_plan.json")
+    args = parse_args()
+    plan_path = Path(args.plan)
     if not plan_path.exists():
         log.error("File not found: %s", plan_path)
         sys.exit(1)
@@ -44,7 +77,11 @@ def main() -> None:
         },
         "healthcheck_url": "http://localhost:8081/health",
         "compose_project_dir": project_dir,
-    })
+        "cooldown_seconds": args.cooldown,
+        "recovery_window_seconds": args.recovery_window,
+        "preflight_timeout_seconds": args.preflight_timeout,
+        "bandwidth_probe_payload_bytes": max(0, args.bandwidth_payload),
+    }, config={"recursion_limit": 2 * len(plan.get("execution_order") or []) + 10})
 
     if result.get("error"):
         log.error("Executor failed: %s", result["error"])
@@ -75,7 +112,15 @@ def main() -> None:
         rca_path = analysis_map.get(r["experiment_id"], {}).get("report_path", "")
         rca_info = f"  RCA: {rca_path}" if rca_path else ""
         print(f"  [{sym}] {r['experiment_id']:<30} {r['fault_type']:<12} → {r['status']}{rca_info}")
+        if not r.get("cleanup_ok", True):
+            print(f"      CLEANUP FAILED: {'; '.join(r.get('cleanup_errors') or [])}")
     print("-" * 70)
+    audit = report.get("cleanup_audit") or {}
+    if audit:
+        print(f"  Final Toxiproxy sweep: {'clean' if audit.get('clean') else 'NEEDS ATTENTION'}")
+        for w in audit.get("warnings") or []:
+            print(f"    ! {w}")
+        print("-" * 70)
 
 
 if __name__ == "__main__":
