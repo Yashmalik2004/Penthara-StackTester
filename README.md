@@ -25,11 +25,14 @@ The LLMs assist with experiment planning and explanatory analysis. Fault injecti
 - Parses Docker Compose service definitions and builds service-role and dependency context.
 - Uses LangGraph and OpenAI structured output to generate a Pydantic-validated `ChaosPlan` with rationale, expected impact, risk, and rollback fields.
 - Supports latency, partition, bandwidth, timeout, and slicer faults.
+- Gives the LLM a description of how each fault behaves in this stack, then runs a deterministic review that adds warnings (never changes values) when a hypothesis contradicts those semantics, for example "cache misses" from a bandwidth limit.
 
 ### Automated fault injection
 - Controls Toxiproxy sidecars for Redis and PostgreSQL.
 - Adds and removes toxics for supported fault types; a partition disables and then re-enables its proxy.
-- Attempts cleanup in a `finally` block, including when observation fails.
+- Names every toxic it creates `stacktester-<experiment_id>-<nonce>` and never modifies toxics without that prefix.
+- Attempts cleanup in a `finally` block, including when observation fails, then re-reads Toxiproxy to verify it. If verification fails it escalates: it force-removes StackTester toxics, then resets the instance, but only when the instance has no unrelated toxics and no proxies disabled by someone else. Otherwise it reports the cleanup as failed.
+- After the last experiment, sweeps every Toxiproxy instance for leftover StackTester toxics and proxies this run disabled, and records a `cleanup_audit` in the report.
 
 ### Application probing
 - Runs real `PUT` and `GET` requests through the application for Redis and PostgreSQL.
@@ -37,7 +40,9 @@ The LLMs assist with experiment planning and explanatory analysis. Fault injecti
 - Captures connection, timeout, HTTP, and invalid-response failures as observations.
 
 ### Performance monitoring
-- Collects three baseline cycles, probes sequentially every two seconds during the fault, then collects three recovery cycles after cleanup.
+- Collects three baseline cycles, probes sequentially every two seconds during the fault (capping in-flight request timeouts at the fault deadline), then observes recovery for up to 30 seconds after cleanup until two consecutive healthy cycles confirm it.
+- Waits a cooldown (20 seconds by default) after each fault and checks application readiness (no open circuit breaker) before the next experiment's baseline.
+- Uses 4 KB probe values for bandwidth experiments in every stage, so a KB/s limit is measurable.
 - Calculates average, nearest-rank P95, and maximum client latency; application-reported latency; request counts; and success/error rates.
 - Measures latency change and time to the first qualifying recovery cycle.
 
@@ -60,7 +65,9 @@ The Planner Agent parses a Compose document, summarizes service roles and depend
 
 ### StackTester Analyzer Agent
 
-The Analyzer Agent receives measured observations and metrics, health-check results, and collected service logs. It produces an evidence-guided Markdown RCA explaining performance degradation and recovery behavior. Python replaces the report's numeric tables with the values calculated by the metrics and scoring modules.
+The Analyzer Agent receives a structured evidence package for one experiment: the experiment timeline, metrics per stage, health checks, circuit-breaker evidence, grouped probe errors, the deterministic resilience assessment, and service logs restricted to the experiment's own time window (`docker compose logs --since/--until`, prioritised per service so errors from every service are kept). It makes one LLM call (prompt version 2.0) and produces an evidence-guided Markdown RCA. Python replaces the report's numeric tables with the values calculated by the metrics and scoring modules.
+
+After generation, a rule-based validator (no extra LLM call) checks the narrative against the evidence: experiment ID, target, fault type, classification, scores, recovery status, success/error rates, unsupported numbers, unsupported service-failure claims and required sections. The result is `passed`, `passed_with_warnings` or `failed`; the text is never rewritten to hide a contradiction. Each RCA stores its provenance (provider, model, temperature, prompt version, duration, token usage and response ID when the provider returns them, source and validation status), shown in the dashboard's Analyzer information panel. Reports generated before this are shown as legacy reports without metadata. New report files never overwrite an existing file with the same experiment ID.
 
 ```mermaid
 flowchart LR
@@ -72,8 +79,8 @@ flowchart LR
     Plan --> Baseline[Baseline PUT/GET probes]
     Baseline --> Fault[Inject Toxiproxy fault]
     Fault --> During[During-fault probes<br/>and health check]
-    During --> Cleanup[Remove toxic or re-enable proxy]
-    Cleanup --> Recovery[Recovery PUT/GET probes]
+    During --> Cleanup[Remove toxic or re-enable proxy<br/>and verify]
+    Cleanup --> Recovery[Recovery window<br/>PUT/GET probes]
     Recovery --> Metrics[Deterministic metrics]
     Metrics --> Score[Deterministic resilience score]
     Score --> Evidence[Metrics + observations<br/>+ health + logs]
@@ -106,17 +113,18 @@ For each experiment in the plan's `execution_order`, the implementation performs
 1. Parse the Docker Compose YAML.
 2. Identify services, roles, and dependency relationships.
 3. Generate a structured experiment plan with the Planner Agent.
-4. Collect three baseline PUT/GET probe cycles for supported targets.
-5. Inject the toxic, or disable the proxy for a partition.
-6. Probe sequentially every two seconds while the fault is active.
-7. Check application health before removing the fault.
-8. Attempt fault cleanup in a `finally` block.
-9. Collect three recovery probe cycles after the cleanup attempt when injection succeeded.
-10. Calculate stage metrics and recovery status/time.
-11. Assess resilience from the collected measurements and health data.
-12. Collect recent Docker Compose logs and generate the RCA with the Analyzer Agent.
+4. Pre-flight: wait out the cooldown since the previous fault's cleanup, remove leftover StackTester toxics on the target, and wait (up to 30 seconds) until `/health` is healthy with no open circuit breaker. The snapshot is stored as `baseline_health`. On timeout the experiment still runs, with a `preflight_warning`.
+5. Collect three baseline PUT/GET probe cycles for supported targets.
+6. Inject the toxic, or disable the proxy for a partition.
+7. Probe sequentially every two seconds while the fault is active. Request timeouts are capped at the fault deadline, so the fault is removed on schedule. Requests cut short this way are flagged `deadline_limited` and excluded from metrics.
+8. Check application health before removing the fault.
+9. Attempt fault cleanup in a `finally` block, verify it against Toxiproxy, and escalate if needed (`cleanup_method`: `normal`, `forced`, `reset` or `failed`).
+10. Observe recovery when injection succeeded: probe every two seconds until two consecutive healthy cycles, or until the 30-second window ends. The window is longer than the demo API's 15-second circuit-breaker timeout.
+11. Calculate stage metrics and recovery status/time.
+12. Assess resilience from the collected measurements and health data.
+13. Collect recent Docker Compose logs and generate the RCA with the Analyzer Agent.
 
-If injection fails, during-fault and recovery observations are skipped, cleanup is still attempted, and the assessment is `NOT_APPLICABLE`. Active application probes currently support only Redis and PostgreSQL; other fault targets are not actively probed.
+After the last experiment, a final sweep verifies every Toxiproxy instance (`cleanup_audit` in the report). If injection fails, during-fault and recovery observations are skipped, cleanup is still attempted, and the assessment is `NOT_APPLICABLE`. Active application probes currently support only Redis and PostgreSQL; other fault targets are not actively probed.
 
 ## 6. Resilience Assessment
 
@@ -133,7 +141,9 @@ Availability scores are 100 at 100% success, 80 at 95% or above, 60 at 80% or ab
 
 Performance bands score 100 for latency increases up to 10%, 90 up to 25%, 75 up to 50%, 60 up to 100%, 40 up to 200%, 20 up to 500%, and 0 above 500%. When baseline and during-fault stages each have at least 20 latency samples, the performance score combines the average band (70%) and P95 band (30%); otherwise P95 is not used in scoring.
 
-Recovery scores 100 within 1 second, 80 within 5 seconds, 60 within 15 seconds, and 30 above 15 seconds. A measured non-recovery scores 0; unknown recovery or failed cleanup makes the dimension unavailable. Containment scores 100 if no unrelated dependency is impacted, 50 if one is impacted, and 0 if two or more are impacted; it is unavailable without per-dependency health data and measurable impact on the target.
+Recovery scores 100 within 1 second, 80 within 5 seconds, 60 within 15 seconds, and 30 above 15 seconds. `recovery_timeout` scores 30: requests were succeeding again, but latency had not returned to within 1.5x baseline when the recovery window ended. `not_recovered` scores 0: requests were still failing when the window ended. Unknown recovery or failed cleanup makes the dimension unavailable. Containment scores 100 if no unrelated dependency is impacted, 50 if one is impacted, and 0 if two or more are impacted; it is unavailable without per-dependency health data and measurable impact on the target. A dependency already impaired in the pre-flight `baseline_health` snapshot is marked `pre_existing` and not counted as impact of the fault.
+
+Methodology version `1.1` added `recovery_timeout`, the recovery window and the pre-existing-impairment rule. Stored assessments are never recalculated, and results without the new fields score exactly as under `1.0`.
 
 The overall score is the weighted mean of available dimensions, re-normalized by the weights included. Classifications are `RESILIENT` at 85-100, `PARTIALLY_RESILIENT` at 60-84.99, and `NON_RESILIENT` below 60. `INCONCLUSIVE` means required availability or performance evidence is missing; `NOT_APPLICABLE` means fault injection failed. A complete outage is always `NON_RESILIENT`. A nominally `RESILIENT` result is capped at `PARTIALLY_RESILIENT` if recovery was not demonstrated, cleanup failed, or during-fault success was below 50%. The health-check `status` remains separate from the resilience classification.
 
@@ -164,10 +174,12 @@ The overall score is the weighted mean of available dimensions, re-normalized by
 │   ├── resilience.py         # Deterministic scoring and classification
 │   ├── analyzer.py           # Analyzer Agent and RCA report generation
 │   ├── client.py             # Toxiproxy REST client
-│   └── scenarios.py          # Scripted fault scenarios
+│   ├── scenarios.py          # Scripted fault scenarios
+│   └── server/               # Dashboard control-plane API (FastAPI)
+├── frontend/                 # Web dashboard (React, Vite, TypeScript, Tailwind)
 ├── examples/                 # Example experiment plans
 ├── operator/                 # Inherited Kubernetes operator, CRD, Helm chart
-├── tests/                    # Probe, executor, metrics, analyzer, resilience
+├── tests/                    # Probe, executor, metrics, analyzer, resilience, server
 ├── toxiproxy/                # Redis and PostgreSQL proxy definitions
 ├── docker-compose.yml        # Local API, Redis, PostgreSQL, Toxiproxy stack
 ├── run_planner.py            # Planner CLI
@@ -240,6 +252,8 @@ The default reads `docker-compose.yml`; both forms print a plan and write `chaos
 python run_executor.py
 ```
 
+Optional flags: `--cooldown SECONDS` (default 20), `--recovery-window SECONDS` (default 30), `--preflight-timeout SECONDS` (default 30) and `--bandwidth-payload BYTES` (default 4096, `0` to disable).
+
 The executor reads `chaos_plan.json`, runs the experiments, then invokes the Analyzer Agent for each result. There is no separate Analyzer CLI. Execution reports are written to `execution_report.json`; RCA Markdown is written under `reports/`.
 
 ### Run a custom experiment plan
@@ -250,6 +264,53 @@ python run_executor.py path\to\custom-plan.json
 ```
 
 The executor uses the plan file's parent directory as the working directory for `docker compose logs`; keep the Compose file there when service-log collection is needed.
+
+### Run the web dashboard
+
+The dashboard has two parts: a control-plane API (`stacktester/server`) that calls the existing Planner, Executor, and Analyzer, and a React frontend. Node.js 20+ is required for the frontend.
+
+Terminal 1, from the repository root (the analyzer writes RCA files to `.\reports`):
+
+```powershell
+python -m pip install -e ".[dev,dashboard]"
+$env:OPENAI_API_KEY = "YOUR_OPENAI_API_KEY"   # optional: Planner and RCA only
+uvicorn stacktester.server.main:app --port 8090
+```
+
+Terminal 2:
+
+```powershell
+Set-Location frontend
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173`. Vite proxies `/api` to `http://127.0.0.1:8090` (override with `STACKTESTER_API_URL`). For a production build, run `npm run build` and serve it with `npm run preview`.
+
+The dashboard provides an overview, the Planner and Analyzer agents, a single-experiment form, experiment history and detail pages, an RCA report browser, and an infrastructure view. Runs execute in a background thread through `build_executor_graph()`; only one run is allowed at a time. Dashboard plans and runs are stored as JSON under `data/` (git-ignored), so history survives restarts. The last CLI `execution_report.json` and existing `reports/*.md` files are shown read-only.
+
+Optional control-plane settings:
+
+| Variable | Default |
+|---|---|
+| `STACKTESTER_API_BASE_URL` | `http://localhost:8081` |
+| `STACKTESTER_HEALTHCHECK_URL` | `http://localhost:8081/health` |
+| `STACKTESTER_TOXIPROXY_REDIS_URL` / `STACKTESTER_TOXIPROXY_POSTGRES_URL` | `http://localhost:8474` / `http://localhost:8475` |
+| `STACKTESTER_DATA_DIR` | `<repo>/data` |
+| `STACKTESTER_COMPOSE_PROJECT` | name from `docker-compose.yml` (set this if the stack was started under another project name) |
+| `STACKTESTER_CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` |
+| `STACKTESTER_COOLDOWN_SECONDS` | `20` |
+| `STACKTESTER_RECOVERY_WINDOW_SECONDS` | `30` |
+| `STACKTESTER_PREFLIGHT_TIMEOUT_SECONDS` | `30` |
+| `STACKTESTER_BANDWIDTH_PAYLOAD_BYTES` | `4096` (maximum 8192) |
+| `STACKTESTER_ANALYZER_PROVIDER` | `openai` (the only supported provider) |
+| `STACKTESTER_ANALYZER_MODEL` | `gpt-4o-mini` |
+| `STACKTESTER_ANALYZER_TEMPERATURE` | `0.3` (0.0 – 2.0) |
+| `STACKTESTER_ANALYZER_TIMEOUT_SECONDS` | `120` (5 – 600, per LLM request) |
+
+The Analyzer settings apply to both automatic (executor) and manual (dashboard) analyses and are shown on the Settings page; changing them requires restarting the backend. Authentication uses `OPENAI_API_KEY`, which is never returned to the browser.
+
+If the control-plane API stops while a run is in progress, its shutdown hook runs the same final Toxiproxy sweep and stores the audit on the run.
 
 ### Run scripted scenarios or tests
 
@@ -324,23 +385,26 @@ Run the test suite from the repository root:
 pytest -q
 ```
 
-The repository currently contains **134 tests** covering probes, executor stage ordering and cleanup, metrics, analyzer evidence handling, and resilience scoring. Tests are network-free: HTTP is mocked, health/Toxiproxy dependencies are stubbed, LLM responses are faked, and executor timing is controlled. They do not validate a live Docker deployment.
+The test suites cover probes (including deadlines and payload size), executor stage ordering, the recovery window, pre-flight and cooldown, cleanup verification and escalation, the final sweep, metrics, planner plan review, analyzer evidence handling, resilience scoring, and the dashboard control-plane API (validation, background jobs, persistence, report access, shutdown sweep). Tests are network-free: HTTP is mocked, health/Toxiproxy dependencies are stubbed (an autouse fixture blocks real Toxiproxy access), LLM responses are faked, and executor timing is controlled. They do not validate a live Docker deployment.
 
 ## 16. Limitations
 
 - StackTester is a local prototype and has not been validated as a production service.
 - The execution report's top-level `overall_status` is derived from health checks, not per-experiment resilience assessments. Use each result's `resilience_assessment` for scored classification.
-- Three baseline and recovery cycles are small samples. P95 is not used for scoring unless baseline and during-fault stages each contain at least 20 latency samples.
+- Three baseline cycles (and as few as three recovery cycles) are small samples. Recovery time is resolved to the two-second probe interval. P95 is not used for scoring unless baseline and during-fault stages each contain at least 20 latency samples.
 - Fault containment relies on one health-check snapshot; non-targeted dependency request paths are not probed.
+- The health check taken while the fault is active uses a 10-second timeout, so a fault can stay active up to that long past its configured duration.
+- The dashboard's shutdown sweep runs on a graceful API stop; a hard kill of the process still leaves cleanup to the next run's pre-flight check or to a manual check.
 - Active probes support only Redis and PostgreSQL. Other fault targets do not receive active application probes.
 - Probe keys remain in the data stores because the demo API has no delete endpoint.
 - RCA prose is LLM-generated and not independently verified. Collected Docker logs are recent lines, not filtered to the experiment time window.
 - The inherited Kubernetes operator and Helm assets have not been revalidated after the probing, metrics, and scoring work. The operator does not pass `api_base_url` to the executor, so in-cluster probes would use the executor's localhost default.
 - Scoring weights and thresholds are initial project rules. The default local database credentials are not production credentials.
+- The dashboard has no authentication and is intended for local use only. Job progress and logs are held in memory; a run interrupted by an API restart is marked `interrupted` and its fault cleanup should be checked on the Infrastructure page. Execution stage tracking is derived from executor log messages.
 
 ## 17. Future Improvements
 
-- A web dashboard for browsing experiments, metrics, scores, and RCA reports is **planned work and is not implemented**.
+- Add authentication and multi-user access to the dashboard; allow editing planner-generated plans before approval.
 - Base the execution summary on resilience classifications rather than health checks.
 - Collect more probe samples for stronger P95 analysis and probe non-targeted dependencies for better containment evidence.
 - Make the API base URL configurable through the CLI and Kubernetes operator, then revalidate the operator workflow.
