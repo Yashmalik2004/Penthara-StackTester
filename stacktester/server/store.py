@@ -8,6 +8,8 @@ Layout (all JSON, written atomically):
 
     data/plans/<plan_id>.json   planner output + approval state
     data/runs/<run_id>.json     one executor invocation: plan, results, RCA text, logs
+    data/batches/<batch_id>.json  multi-experiment analysis: selection, per-experiment
+                                status and RCA references, consolidated report
     data/activity.jsonl         append-only agent activity feed
 
 Read-only sources that pre-date the dashboard are also exposed:
@@ -76,11 +78,23 @@ def jsonable(value: Any) -> Any:
     return to_jsonable_python(value)
 
 
-def _read_json(path: Path) -> Any | None:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+def _read_json(path: Path, attempts: int = 10, delay: float = 0.02) -> Any | None:
+    """Parsed JSON, or None when the file is missing or unreadable.
+
+    On Windows, opening a file while another thread atomically replaces it can
+    fail with a transient ``PermissionError``; retry briefly so polling readers
+    never see a record "disappear" mid-write.
+    """
+    for attempt in range(attempts):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            if attempt == attempts - 1:
+                return None
+            time.sleep(delay)
+        except (OSError, ValueError):
+            return None
+    return None
 
 
 def _replace(tmp: Path, path: Path, attempts: int = 20, delay: float = 0.05) -> None:
@@ -267,6 +281,62 @@ class Store:
                     ).strip()
                 self.mutate_run(run["run_id"], _mark)
                 count += 1
+        return count
+
+    # ── multi-experiment analysis batches ────────────────────
+    def save_batch(self, batch: dict[str, Any]) -> None:
+        with _LOCK:
+            batch["updated_at"] = utc_now()
+            _write_json(self.s.batches_dir / f"{batch['batch_id']}.json", batch)
+
+    def get_batch(self, batch_id: str) -> dict[str, Any] | None:
+        if not is_safe_id(batch_id):
+            return None
+        return _read_json(self.s.batches_dir / f"{batch_id}.json")
+
+    def list_batches(self) -> list[dict[str, Any]]:
+        batches = [b for b in (_read_json(f) for f in self._files(self.s.batches_dir)) if b]
+        return sorted(batches, key=lambda b: b.get("created_at", ""), reverse=True)
+
+    def mutate_batch(self, batch_id: str, fn) -> dict[str, Any] | None:
+        """Read-modify-write a batch under the store lock."""
+        with _LOCK:
+            batch = self.get_batch(batch_id)
+            if batch is None:
+                return None
+            fn(batch)
+            self.save_batch(batch)
+            return batch
+
+    def discard_batch(self, batch_id: str) -> None:
+        """Remove a batch record that was created but never started (claim conflict)."""
+        with _LOCK:
+            path = self.s.batches_dir / f"{batch_id}.json"
+            if is_safe_id(batch_id) and path.is_file():
+                path.unlink()
+
+    def mark_interrupted_batches(self) -> int:
+        """Batches left queued/running by a previous server process stop and can be retried."""
+        count = 0
+        for batch in self.list_batches():
+            if batch.get("status") not in ("queued", "running"):
+                continue
+
+            def _mark(b: dict[str, Any]) -> None:
+                b["status"] = "interrupted"
+                b["finished_at"] = b.get("finished_at") or utc_now()
+                b["error"] = "The server stopped before this analysis batch finished. Retry to continue."
+                b["current_record_id"] = None
+                b["stage"] = None
+                for item in b.get("experiments") or []:
+                    if item.get("status") == "running":
+                        item.update(status="failed", error="Interrupted by a server restart.",
+                                    finished_at=utc_now())
+                cons = b.get("consolidated") or {}
+                if cons.get("status") == "running":
+                    cons.update(status="failed", error="Interrupted by a server restart.")
+            self.mutate_batch(batch["batch_id"], _mark)
+            count += 1
         return count
 
     def legacy_run(self) -> dict[str, Any] | None:

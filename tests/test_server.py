@@ -85,9 +85,10 @@ def make_result(experiment_id: str) -> dict[str, Any]:
 class FakeExecutorGraph:
     """Mimics build_executor_graph().stream(..., stream_mode='updates')."""
 
-    def __init__(self, gate: threading.Event | None = None, analysis_ok: bool = True) -> None:
+    def __init__(self, gate: threading.Event | None = None,
+                 after_result: threading.Event | None = None) -> None:
         self.gate = gate
-        self.analysis_ok = analysis_ok
+        self.after_result = after_result   # pause after the result exists, before evidence/cleanup
         self.states: list[dict[str, Any]] = []
 
     def stream(self, state: dict[str, Any], config: dict[str, Any] | None = None,
@@ -100,15 +101,44 @@ class FakeExecutorGraph:
             self.gate.wait(5)
         result = make_result(exp_id)
         yield {"execute_experiment": {"results": [result]}}
-        analysis = ({"experiment_id": exp_id, "rca_markdown": FULL_RCA,
-                     "report_path": "", "missing_sections": []} if self.analysis_ok else
-                    {"experiment_id": exp_id, "rca_markdown": "Analysis failed: no key",
-                     "report_path": ""})
-        if self.analysis_ok:
-            analysis["report_path"] = "reports/stacktester_report_x.md"
-        yield {"analyze_experiment": {"analyses": [analysis], "current_index": 1}}
+        if self.after_result is not None:
+            self.after_result.wait(5)
+        # The real executor saves the experiment-window logs; it never runs the analyzer.
+        yield {"collect_evidence": {"evidence": [{"experiment_id": exp_id, "logs": saved_logs(result)}],
+                                    "current_index": 1}}
         yield {"summarize": {"report": {"plan_summary": "s", "total_experiments": 1,
                                         "results": [result], "overall_status": "RESILIENT — ok"}}}
+
+
+def saved_logs(result: dict[str, Any]) -> dict[str, Any]:
+    from stacktester import evidence
+
+    window = evidence.experiment_window(result)
+    logs = evidence.log_evidence_from_text(
+        {"api": "2026-12-03T10:00:05.000Z ERROR redis timeout after 300ms\n"
+                "2026-12-03T10:00:15.000Z INFO redis reconnected"}, window=window)
+    return evidence.log_evidence_to_dict(logs)
+
+
+def fake_analysis(monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]] | None = None,
+                  markdown: str | None = None) -> None:
+    """Replace the LLM pipeline with a stub that records how it was called."""
+    import stacktester.analyzer as analyzer_mod
+
+    def fake(**kwargs: Any) -> dict[str, Any]:
+        if calls is not None:
+            calls.append(kwargs)
+        for stage in analyzer_mod.ANALYSIS_STAGES:
+            (kwargs.get("progress") or (lambda s: None))(stage)
+        return {"experiment_id": kwargs["experiment"].experiment_id, "rca_markdown": markdown or FULL_RCA,
+                "report_path": "reports/stacktester_report_x.md", "missing_sections": []}
+    monkeypatch.setattr(analyzer_mod, "analyze_experiment", fake)
+
+
+def run_one(client: TestClient) -> str:
+    """Execute one experiment through the API and return its record id."""
+    wait_job(client, client.post("/api/experiments", json=LATENCY_BODY).json()["job_id"])
+    return client.get("/api/experiments").json()[0]["id"]
 
 
 def wait_job(client: TestClient, job_id: str, timeout: float = 5.0) -> dict[str, Any]:
@@ -271,12 +301,15 @@ def test_manual_experiment_runs_existing_executor_and_persists(
 
     rows = client.get("/api/experiments").json()
     row = next(r for r in rows if r["source"] == "dashboard")
-    assert row["rca_status"] == "completed" and row["duration_seconds"] == 5
+    assert row["duration_seconds"] == 5
+    # Execution never starts the Resilience Analysis Agent: awaiting an explicit request.
+    assert row["rca_status"] == "missing" and row["analysis_status"] == "not_started"
+    assert row["evidence_saved"] is True
 
     detail = client.get(f"/api/experiments/{row['id']}").json()
     stored_score = detail["result"]["resilience_assessment"]["overall_score"]
     assert detail["summary"]["overall_score"] == stored_score  # passed through, not recomputed
-    assert detail["can_analyze"] is False
+    assert detail["can_analyze"] is True and detail["rca"] is None
 
     # Persisted to disk: a fresh app instance sees the same run.
     fresh = TestClient(create_app(settings))
@@ -297,28 +330,26 @@ def test_only_one_execution_at_a_time(client: TestClient, monkeypatch: pytest.Mo
 def test_failed_analysis_can_be_retried_with_analyzer(
     client: TestClient, settings: Settings, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(executor_mod, "build_executor_graph", lambda: FakeExecutorGraph(analysis_ok=False))
-    wait_job(client, client.post("/api/experiments", json=LATENCY_BODY).json()["job_id"])
-    rid = client.get("/api/experiments").json()[0]["id"]
+    fake_exec = FakeExecutorGraph()
+    monkeypatch.setattr(executor_mod, "build_executor_graph", lambda: fake_exec)
+    rid = run_one(client)
+    # First attempt fails (no OPENAI_API_KEY in tests): recorded, retry allowed.
+    failed = wait_job(client, client.post(f"/api/experiments/{rid}/analyze").json()["job_id"])
+    assert failed["status"] == "failed"
     detail = client.get(f"/api/experiments/{rid}").json()
     assert detail["rca"]["status"] == "failed" and detail["can_analyze"] is True
+    assert detail["analysis_status"] == "failed"
 
     calls: list[dict[str, Any]] = []
-
-    def fake_analyze(**kwargs: Any) -> dict[str, Any]:
-        calls.append(kwargs)
-        return {"experiment_id": kwargs["experiment"].experiment_id, "rca_markdown": FULL_RCA,
-                "report_path": str(settings.reports_dir / "x.md"), "missing_sections": []}
-
-    import stacktester.analyzer as analyzer_mod
-    monkeypatch.setattr(analyzer_mod, "analyze_experiment", fake_analyze)
+    fake_analysis(monkeypatch, calls)
     job = client.post(f"/api/experiments/{rid}/analyze").json()
     assert wait_job(client, job["job_id"])["status"] == "completed"
     assert calls[0]["reports_dir"] == settings.reports_dir
     assert calls[0]["result"]["resilience_assessment"] is not None
     detail = client.get(f"/api/experiments/{rid}").json()
-    assert detail["rca"]["status"] == "completed"
+    assert detail["rca"]["status"] == "completed" and detail["analysis_status"] == "completed"
     assert client.post(f"/api/experiments/{rid}/analyze").status_code == 409
+    assert len(fake_exec.states) == 1          # the experiment itself was never re-run
 
 
 # ── reports & legacy data ───────────────────────────────────
@@ -355,7 +386,9 @@ def test_report_lookup_cannot_escape_reports_dir(client: TestClient, report_id: 
 
 def test_summary_aggregates_stored_scores(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(executor_mod, "build_executor_graph", lambda: FakeExecutorGraph())
-    wait_job(client, client.post("/api/experiments", json=LATENCY_BODY).json()["job_id"])
+    rid = run_one(client)
+    fake_analysis(monkeypatch)
+    wait_job(client, client.post(f"/api/experiments/{rid}/analyze").json()["job_id"])
     s = client.get("/api/dashboard/summary").json()
     row = client.get("/api/experiments").json()[0]
     assert s["total_experiments"] == 1
@@ -575,7 +608,9 @@ def test_legacy_rca_without_metadata_stays_readable(
     client: TestClient, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(executor_mod, "build_executor_graph", lambda: FakeExecutorGraph())
-    wait_job(client, client.post("/api/experiments", json=LATENCY_BODY).json()["job_id"])
+    rid = run_one(client)
+    fake_analysis(monkeypatch)   # a record shaped like those stored before provenance existed
+    wait_job(client, client.post(f"/api/experiments/{rid}/analyze").json()["job_id"])
     row = client.get("/api/experiments").json()[0]
     assert row["rca_status"] == "completed" and row["rca_validation_status"] is None
     rca = client.get(f"/api/experiments/{row['id']}").json()["rca"]
@@ -588,7 +623,7 @@ def test_dashboard_analysis_uses_central_factory_and_records_source(
 ) -> None:
     from stacktester import llm_config
 
-    monkeypatch.setattr(executor_mod, "build_executor_graph", lambda: FakeExecutorGraph(analysis_ok=False))
+    monkeypatch.setattr(executor_mod, "build_executor_graph", lambda: FakeExecutorGraph())
     wait_job(client, client.post("/api/experiments", json=LATENCY_BODY).json()["job_id"])
     rid = client.get("/api/experiments").json()[0]["id"]
 
@@ -626,7 +661,7 @@ def test_dashboard_analysis_uses_central_factory_and_records_source(
 def test_dashboard_analysis_without_key_records_failure(
     client: TestClient, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(executor_mod, "build_executor_graph", lambda: FakeExecutorGraph(analysis_ok=False))
+    monkeypatch.setattr(executor_mod, "build_executor_graph", lambda: FakeExecutorGraph())
     wait_job(client, client.post("/api/experiments", json=LATENCY_BODY).json()["job_id"])
     rid = client.get("/api/experiments").json()[0]["id"]
     job = wait_job(client, client.post(f"/api/experiments/{rid}/analyze").json()["job_id"])
@@ -634,6 +669,180 @@ def test_dashboard_analysis_without_key_records_failure(
     detail = client.get(f"/api/experiments/{rid}").json()
     assert detail["rca"]["status"] == "failed" and detail["can_analyze"] is True
     assert detail["rca"]["analyzer"]["source"] == "dashboard"
+
+
+# ── Explicit ("Start Analysis") workflow ────────────────────
+
+def test_execution_saves_evidence_and_never_starts_the_analyzer(
+    client: TestClient, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stacktester.analyzer as analyzer_mod
+
+    def must_not_run(**kwargs: Any) -> Any:
+        raise AssertionError("the executor must not start an analysis")
+    monkeypatch.setattr(analyzer_mod, "analyze_experiment", must_not_run)
+    monkeypatch.setattr(executor_mod, "build_executor_graph", lambda: FakeExecutorGraph())
+    rid = run_one(client)
+
+    run = json.loads(next((settings.data_dir / "runs").glob("run-*.json")).read_text(encoding="utf-8"))
+    eid = run["results"][0]["experiment_id"]
+    assert run["status"] == "completed" and run.get("analyses") == {}
+    assert run["evidence"][eid]["services"]["api"]["lines"]           # logs persisted with the run
+    assert run["evidence"][eid]["window"]["applied"] is True
+
+    detail = client.get(f"/api/experiments/{rid}").json()
+    assert detail["analysis_status"] == "not_started" and detail["can_analyze"] is True
+    assert detail["evidence"]["saved"] is True and detail["evidence"]["services"]["api"]["lines"] == 2
+    assert set(detail["evidence"]["services"]["api"]) == {"status", "lines"}   # counts only, no log text
+    assert not [j for j in client.get("/api/jobs").json() if j["kind"] == "analysis"]
+    assert "analyzer" not in {a["agent"] for a in client.get("/api/dashboard/summary").json()["activity"]}
+
+
+def test_start_analysis_loads_saved_evidence_and_reports_real_stages(
+    client: TestClient, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_exec = FakeExecutorGraph()
+    monkeypatch.setattr(executor_mod, "build_executor_graph", lambda: fake_exec)
+    rid = run_one(client)
+    run = json.loads(next((settings.data_dir / "runs").glob("run-*.json")).read_text(encoding="utf-8"))
+    eid = run["results"][0]["experiment_id"]
+
+    calls: list[dict[str, Any]] = []
+    stages_seen: list[str] = []
+    fake_analysis(monkeypatch, calls)
+    from stacktester.server import jobs as jobs_mod
+    original_update = jobs_mod.JobManager._update
+
+    def spy(self: Any, job: dict[str, Any], **changes: Any) -> None:
+        if job["kind"] == "analysis" and "stage" in changes:
+            stages_seen.append(changes["stage"])
+        original_update(self, job, **changes)
+    monkeypatch.setattr(jobs_mod.JobManager, "_update", spy)
+
+    job = client.post(f"/api/experiments/{rid}/analyze").json()
+    assert job["kind"] == "analysis" and job["stages"][0] == "initializing"
+    done = wait_job(client, job["job_id"])
+    assert done["status"] == "completed" and done["stage"] == "completed"
+    assert calls[0]["saved_logs"] == run["evidence"][eid]             # the executor's saved evidence
+    assert calls[0]["result"] == run["results"][0]
+    assert stages_seen[:6] == ["loading_evidence", "evaluating_metrics", "examining_logs",
+                               "generating_rca", "validating", "saving"]
+    assert len(fake_exec.states) == 1                                   # nothing re-executed
+
+    status = client.get(f"/api/experiments/{rid}/analysis").json()
+    assert status["analysis_status"] == "completed" and status["job"] is None
+    assert status["rca"]["status"] == "completed" and status["can_analyze"] is False
+
+
+def test_duplicate_analysis_requests_are_rejected_while_running(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stacktester.analyzer as analyzer_mod
+
+    monkeypatch.setattr(executor_mod, "build_executor_graph", lambda: FakeExecutorGraph())
+    rid = run_one(client)
+    release, entered = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    def slow(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs["experiment"].experiment_id)
+        kwargs["progress"]("generating_rca")
+        entered.set()
+        release.wait(5)
+        return {"experiment_id": kwargs["experiment"].experiment_id, "rca_markdown": FULL_RCA,
+                "report_path": "reports/stacktester_report_x.md", "missing_sections": []}
+    monkeypatch.setattr(analyzer_mod, "analyze_experiment", slow)
+
+    first = client.post(f"/api/experiments/{rid}/analyze")
+    assert first.status_code == 200
+    assert entered.wait(5)
+    second = client.post(f"/api/experiments/{rid}/analyze")
+    assert second.status_code == 409 and "already running" in second.json()["detail"]
+
+    status = client.get(f"/api/experiments/{rid}/analysis").json()
+    assert status["analysis_status"] == "running" and status["can_analyze"] is False
+    assert status["job"]["job_id"] == first.json()["job_id"] and status["job"]["stage"] == "generating_rca"
+    assert client.get("/api/experiments").json()[0]["analysis_status"] == "running"
+
+    release.set()
+    assert wait_job(client, first.json()["job_id"])["status"] == "completed"
+    assert calls == [calls[0]]                                         # exactly one analysis ran
+    assert client.get(f"/api/experiments/{rid}/analysis").json()["analysis_status"] == "completed"
+
+
+def test_analysis_waits_until_execution_and_cleanup_verification_finish(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pause = threading.Event()
+    monkeypatch.setattr(executor_mod, "build_executor_graph", lambda: FakeExecutorGraph(after_result=pause))
+    job = client.post("/api/experiments", json=LATENCY_BODY).json()
+    deadline = time.time() + 5
+    while not client.get("/api/experiments").json() and time.time() < deadline:
+        time.sleep(0.02)
+    rid = client.get("/api/experiments").json()[0]["id"]
+    detail = client.get(f"/api/experiments/{rid}").json()
+    assert detail["can_analyze"] is False and "still running" in detail["analyze_unavailable_reason"]
+    assert client.post(f"/api/experiments/{rid}/analyze").status_code == 409
+    pause.set()
+    wait_job(client, job["job_id"])
+    assert client.get(f"/api/experiments/{rid}").json()["can_analyze"] is True
+
+
+def test_runs_recorded_before_saved_evidence_fall_back_to_docker_logs(
+    client: TestClient, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runs = settings.data_dir / "runs"
+    runs.mkdir(parents=True)
+    result = make_result("old-exp")
+    plan = {"summary": "s", "total_experiments": 1, "execution_order": ["old-exp"],
+            "experiments": [{"experiment_id": "old-exp", "target_service": "redis",
+                             "fault_type": "latency", "duration_seconds": 20, "rationale": "r",
+                             "expected_impact": "slower", "risk_level": "low", "rollback": "remove",
+                             "latency_ms": 300}]}
+    (runs / "run-old.json").write_text(json.dumps({
+        "run_id": "run-old", "source": "dashboard", "name": "old", "status": "completed",
+        "created_at": "2026-12-03T10:00:00+00:00", "plan": plan, "results": [result],
+        "analyses": {}}, default=str), encoding="utf-8")
+    calls: list[dict[str, Any]] = []
+    fake_analysis(monkeypatch, calls)
+    rid = client.get("/api/experiments").json()[0]["id"]
+    assert client.get(f"/api/experiments/{rid}").json()["evidence"] == {"saved": False}
+    assert wait_job(client, client.post(f"/api/experiments/{rid}/analyze").json()["job_id"])["status"] == "completed"
+    logs = calls[0]["saved_logs"]
+    assert any("not saved when the experiment ran" in lim for lim in logs.limitations)
+
+
+def test_previously_completed_reports_stay_accessible_and_are_not_regenerated(
+    client: TestClient, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runs = settings.data_dir / "runs"
+    runs.mkdir(parents=True)
+    result = make_result("done-exp")
+    plan = {"summary": "s", "total_experiments": 1, "execution_order": ["done-exp"],
+            "experiments": [{"experiment_id": "done-exp", "target_service": "redis",
+                             "fault_type": "latency", "duration_seconds": 20, "rationale": "r",
+                             "expected_impact": "slower", "risk_level": "low", "rollback": "remove",
+                             "latency_ms": 300}]}
+    analysis = {"status": "completed", "rca_markdown": FULL_RCA, "report_path": None,
+                "missing_sections": [], "generated_at": "2026-12-03T10:01:00+00:00", "source": "executor"}
+    path = runs / "run-done.json"
+    path.write_text(json.dumps({
+        "run_id": "run-done", "source": "dashboard", "name": "done", "status": "completed",
+        "created_at": "2026-12-03T10:00:00+00:00", "plan": plan, "results": [result],
+        "analyses": {"done-exp": analysis}}, default=str), encoding="utf-8")
+    before = path.read_bytes()
+
+    import stacktester.analyzer as analyzer_mod
+    monkeypatch.setattr(analyzer_mod, "analyze_experiment",
+                        lambda **kw: (_ for _ in ()).throw(AssertionError("must not regenerate")))
+    row = client.get("/api/experiments").json()[0]
+    assert row["analysis_status"] == "completed" and row["rca_status"] == "completed"
+    detail = client.get(f"/api/experiments/{row['id']}").json()
+    assert detail["rca"]["rca_markdown"] == FULL_RCA and detail["can_analyze"] is False
+    assert client.post(f"/api/experiments/{row['id']}/analyze").status_code == 409
+    report_id = detail["rca"]["report_id"]
+    assert client.get(f"/api/reports/{report_id}/download").text.endswith(FULL_RCA)
+    assert path.read_bytes() == before
 
 
 def test_settings_reflect_runtime_analyzer_configuration(

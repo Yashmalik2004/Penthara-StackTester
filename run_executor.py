@@ -6,6 +6,11 @@ Usage:
     python run_executor.py                    # uses ./resilience_test_plan.json
     python run_executor.py path/to/plan.json  # custom plan
     python run_executor.py plan.json --cooldown 20 --recovery-window 30 --preflight-timeout 30
+    python run_executor.py plan.json --analyze  # also run the Resilience Analysis Agent
+
+The executor never calls the LLM on its own. It saves each experiment's evidence;
+the Resilience Analysis Agent runs only when explicitly requested (``--analyze``
+here, or "Start Analysis" in the dashboard).
 """
 from __future__ import annotations
 
@@ -56,7 +61,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--bandwidth-payload", type=int, default=DEFAULT_BANDWIDTH_PROBE_PAYLOAD_BYTES,
                     help="probe value size in bytes for bandwidth experiments, 0 to disable "
                          "(default %(default)s)")
+    ap.add_argument("--analyze", action="store_true",
+                    help="after execution and cleanup verification, explicitly run the Resilience "
+                         "Analysis Agent on each experiment's saved evidence (requires OPENAI_API_KEY)")
     return ap.parse_args(argv)
+
+
+def analyze_results(plan: dict, result: dict, project_dir: str) -> list[dict]:
+    """Explicitly requested analysis of an already finished execution (no re-run, no faults)."""
+    from stacktester.analyzer import AnalysisFailed, analyze_experiment
+    from stacktester.models import ResilienceTest
+
+    configs = {e["experiment_id"]: e for e in plan.get("experiments") or []}
+    saved = {e["experiment_id"]: e.get("logs") for e in result.get("evidence") or []}
+    analyses = []
+    for res in result.get("results") or []:
+        eid = res["experiment_id"]
+        if eid not in configs:
+            continue
+        try:
+            analyses.append(analyze_experiment(
+                ResilienceTest(**configs[eid]), res, compose_project_dir=project_dir,
+                source="cli", saved_logs=saved.get(eid)))
+        except AnalysisFailed as exc:
+            analyses.append(exc.record)
+    return analyses
 
 
 def main() -> None:
@@ -77,7 +106,7 @@ def main() -> None:
 
     project_dir = str(plan_path.resolve().parent)
 
-    log.info("Starting execution (with RCA analysis after each experiment)...")
+    log.info("Starting execution (analysis %s)...", "will run after execution" if args.analyze else "not requested")
     result = graph.invoke({
         "plan": plan,
         "proxy_api_map": {
@@ -112,14 +141,14 @@ def main() -> None:
     print("\n" + "-" * 70)
     print(f"  OVERALL: {report['overall_status']}")
     print("-" * 70)
-    analyses = result.get("analyses", [])
+    analyses = analyze_results(plan, result, project_dir) if args.analyze else []
     analysis_map = {a["experiment_id"]: a for a in analyses}
 
     for r in report["results"]:
         icon = {"healthy": "+", "degraded": "~", "failed": "!"}
         sym = icon.get(r["status"], "?")
         rca_path = analysis_map.get(r["experiment_id"], {}).get("report_path", "")
-        rca_info = f"  RCA: {rca_path}" if rca_path else ""
+        rca_info = f"  RCA: {rca_path}" if rca_path else ("" if args.analyze else "  analysis not started")
         print(f"  [{sym}] {r['experiment_id']:<30} {r['fault_type']:<12} → {r['status']}{rca_info}")
         if not r.get("cleanup_ok", True):
             print(f"      CLEANUP FAILED: {'; '.join(r.get('cleanup_errors') or [])}")

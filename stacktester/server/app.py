@@ -29,10 +29,15 @@ from stacktester.planner import review_plan
 from stacktester.probe import PROBE_ENDPOINTS
 from stacktester.server.config import Settings, load_settings
 from stacktester.server.health import health_snapshot
-from stacktester.server.jobs import EXECUTION_STAGES, JobManager
+from stacktester.evidence import saved_evidence_overview
+from stacktester.server.jobs import EXECUTION_STAGES, AnalysisInProgress, JobManager
 from stacktester.server.schemas import (
     FAULT_PARAMETERS,
     OPTIONAL_PARAMETERS,
+    AnalysisStatusView,
+    BatchCreate,
+    BatchView,
+    RevalidationResult,
     ComposeInput,
     ExperimentCreate,
     ExperimentDetail,
@@ -56,6 +61,7 @@ VERSION = "0.1.0"
 _EXP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MAX_YAML_ALIASES = 200
 FILE_REPORT_PREFIX = "file:"
+CONSOLIDATED_REPORT_PREFIX = "consolidated:"
 
 
 # ── Compose validation (content is only parsed, never executed or written) ──
@@ -147,11 +153,35 @@ def _rca_for(store: Store, run: dict[str, Any], experiment_id: str) -> dict[str,
     return None
 
 
-def _summary(store: Store, run: dict[str, Any], result: dict[str, Any]) -> ExperimentSummary:
+def _analysis_status(rca: dict[str, Any] | None, running: bool) -> str:
+    """not_started → running → completed | failed (a failed analysis can be started again)."""
+    if running:
+        return "running"
+    if rca and rca.get("status") in ("completed", "failed"):
+        return rca["status"]
+    return "not_started"
+
+
+def _ineligible_reason(run: dict[str, Any], config: dict[str, Any] | None) -> str | None:
+    """Why an executed experiment cannot be analysed (None when it can)."""
+    if run.get("source") == "legacy":
+        return "Imported from execution_report.json, which does not store the experiment configuration."
+    if config is None:
+        return "Experiment configuration not found in the run."
+    if run.get("status") in ("queued", "running"):
+        return ("The Resilience Test Executor is still running this plan. Analysis can start "
+                "once execution and the final cleanup verification have finished.")
+    return None
+
+
+def _summary(store: Store, run: dict[str, Any], result: dict[str, Any],
+             analysis_running: frozenset[str] | set[str] = frozenset()) -> ExperimentSummary:
     eid = result.get("experiment_id", "")
     ra = result.get("resilience_assessment") or {}
     metrics = result.get("metrics") or {}
-    config = store.experiment_config(run, eid) or {}
+    raw_config = store.experiment_config(run, eid)
+    ineligible = _ineligible_reason(run, raw_config)
+    config = raw_config or {}
     rca = _rca_for(store, run, eid)
     return ExperimentSummary(
         id=record_id(run["run_id"], eid),
@@ -173,11 +203,16 @@ def _summary(store: Store, run: dict[str, Any], result: dict[str, Any]) -> Exper
         finished_at=result.get("finished_at") or None,
         rca_status=(rca or {}).get("status", "missing"),
         rca_validation_status=(rca or {}).get("validation_status"),
+        analysis_status=_analysis_status(rca, record_id(run["run_id"], eid) in analysis_running),
+        evidence_saved=bool((run.get("evidence") or {}).get(eid)),
+        analysis_eligible=ineligible is None,
+        analysis_ineligible_reason=ineligible,
     )
 
 
-def _all_summaries(store: Store) -> list[ExperimentSummary]:
-    rows = [_summary(store, run, res) for run, res in store.iter_records()]
+def _all_summaries(store: Store,
+                   analysis_running: frozenset[str] | set[str] = frozenset()) -> list[ExperimentSummary]:
+    rows = [_summary(store, run, res, analysis_running) for run, res in store.iter_records()]
     return sorted(rows, key=lambda r: r.started_at or "", reverse=True)
 
 
@@ -209,6 +244,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "Server started outside the project root (%s). The executor's analyzer writes "
             "RCA files to ./reports relative to the working directory.", settings.project_root,
         )
+    stopped_batches = store.mark_interrupted_batches()
+    if stopped_batches:
+        logger.warning("Marked %d unfinished analysis batch(es) as interrupted", stopped_batches)
     interrupted = store.mark_interrupted_runs()
     if interrupted:
         logger.warning("Marked %d unfinished run(s) from a previous process as interrupted", interrupted)
@@ -299,7 +337,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @api.get("/dashboard/summary")
     def dashboard_summary() -> dict[str, Any]:
-        rows = _all_summaries(store)
+        rows = _all_summaries(store, _analysis_running())
         scored = [r for r in rows if r.overall_score is not None]
         counts: dict[str, int] = {}
         for r in rows:
@@ -472,7 +510,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         run = {
             "run_id": run_id, "source": "dashboard", "name": name, "plan_id": plan_id,
             "status": "queued", "created_at": utc_now(), "started_at": None, "finished_at": None,
-            "plan": model.model_dump(mode="json"), "results": [], "analyses": {},
+            "plan": model.model_dump(mode="json"), "results": [], "evidence": {}, "analyses": {},
             "report": None, "overall_status": None, "error": None, "logs": [],
         }
         store.save_run(run)
@@ -508,9 +546,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         validate_plan_for_execution(plan.model_dump(mode="json"), settings)
         return _start_run(plan, name=body.name, plan_id=None)
 
+    def _analysis_running() -> set[str]:
+        return jobs.analysing_record_ids()
+
     @api.get("/experiments", response_model=list[ExperimentSummary])
     def list_experiments() -> list[ExperimentSummary]:
-        return _all_summaries(store)
+        return _all_summaries(store, _analysis_running())
 
     @api.get("/experiments/{rid}", response_model=ExperimentDetail)
     def get_experiment(rid: str) -> ExperimentDetail:
@@ -521,27 +562,287 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         eid = result["experiment_id"]
         config = store.experiment_config(run, eid)
         rca = _rca_for(store, run, eid)
-        reason = None
-        if run.get("source") == "legacy":
-            reason = "Imported from execution_report.json, which does not store the experiment configuration."
-        elif config is None:
-            reason = "Experiment configuration not found in the run."
-        elif rca and rca.get("status") == "completed":
-            reason = "An RCA report already exists for this experiment."
-        elif any(j["kind"] == "analysis" and j["status"] in ("queued", "running")
-                 and j["ref"].get("record_id") == rid for j in jobs.list()):
-            reason = "Analysis is already running."
+        active = jobs.active_analysis(rid)
+        waiting_in = jobs.queued_in_batch(rid)
+        reason = _ineligible_reason(run, config)
+        if reason and run.get("source") != "legacy" and config is not None:
+            reason = reason if active is None else "Analysis is already running."
+        if reason is None:
+            if active is not None:
+                reason = "Analysis is already running."
+            elif waiting_in:
+                reason = f"Waiting for its turn in multi-experiment analysis {waiting_in}."
+            elif rca and rca.get("status") == "completed":
+                reason = "An RCA report already exists for this experiment."
+        summary = _summary(store, run, result, {rid} if active else frozenset())
         return ExperimentDetail(
-            summary=_summary(store, run, result), configuration=config, result=result,
+            summary=summary, configuration=config, result=result,
             rca=rca, run=_run_view(run), can_analyze=reason is None, analyze_unavailable_reason=reason,
+            analysis_status=summary.analysis_status, analysis_job=active,
+            evidence=saved_evidence_overview((run.get("evidence") or {}).get(eid)),
+        )
+
+    @api.post("/experiments/{rid}/analysis/revalidate", response_model=RevalidationResult)
+    def revalidate_report(rid: str) -> RevalidationResult:
+        """Re-validate the stored RCA report with the current deterministic validator.
+
+        Only the report's validation metadata changes (the replaced result is kept in
+        ``validation_history``). The RCA text, the experiment result, metrics, scores,
+        classification, evidence and the Analyzer's generation metadata are untouched.
+        No LLM call, no Docker access, nothing is executed.
+        """
+        from stacktester.analyzer import revalidate_report as run_validator
+
+        got = store.get_record(rid)
+        if got is None:
+            raise HTTPException(404, "Experiment not found.")
+        run, result = got
+        eid = result.get("experiment_id")
+        if run.get("source") == "legacy":
+            raise HTTPException(422, "Reports imported from execution_report.json / reports/*.md have no "
+                                     "stored experiment configuration or evidence and cannot be re-validated.")
+        if jobs.active_analysis(rid) is not None or jobs.queued_in_batch(rid):
+            raise HTTPException(409, "An analysis of this experiment is running; re-validate after it finishes.")
+        report = (run.get("analyses") or {}).get(eid)
+        if not report:
+            raise HTTPException(404, "No RCA report exists for this experiment.")
+        if report.get("status") != "completed" or not (report.get("rca_markdown") or "").strip():
+            raise HTTPException(422, "The stored analysis is not a completed RCA report "
+                                     f"(status: {report.get('status') or 'unknown'}); there is nothing to re-validate.")
+        config = store.experiment_config(run, eid)
+        if config is None:
+            raise HTTPException(422, "The experiment configuration is missing from the run.")
+        if not result.get("resilience_assessment") or result.get("metrics") is None:
+            raise HTTPException(422, "The stored experiment result has no metrics or resilience assessment; "
+                                     "the report cannot be validated against it.")
+        saved_logs = (run.get("evidence") or {}).get(eid)
+        if not saved_logs:
+            raise HTTPException(422, "No saved evidence for this experiment: it was executed before service logs "
+                                     "were saved with the run. Validating without its logs could produce "
+                                     "incorrect findings, so the stored validation was left unchanged.")
+        fingerprint = (report.get("generated_at"), report.get("report_path"), report.get("rca_markdown"))
+        try:
+            validation = run_validator(ResilienceTest(**config), result, report, saved_logs)
+        except Exception as exc:  # noqa: BLE001 — never store a result that did not complete
+            logger.exception("re-validation of %s failed", rid)
+            raise HTTPException(500, f"Validation could not complete ({type(exc).__name__}: {exc}); "
+                                     "the stored validation was not changed.") from exc
+        revalidated_at = utc_now()
+        previous: dict[str, Any] = {}
+
+        class _ReportChanged(Exception):
+            pass
+
+        def apply(r: dict[str, Any]) -> None:
+            # Under the store lock: re-read the current record so concurrent requests
+            # each append the result they actually replace (no lost history).
+            current = (r.get("analyses") or {}).get(eid)
+            if not current or (current.get("generated_at"), current.get("report_path"),
+                               current.get("rca_markdown")) != fingerprint:
+                raise _ReportChanged
+            old = current.get("validation")
+            previous["value"] = old
+            history = list(current.get("validation_history") or [])
+            history.append({**old, "replaced_at": revalidated_at} if old else {
+                "status": None, "validator_version": None, "validated_at": None,
+                "note": "Not validated: the report was generated before RCA validation existed.",
+                "replaced_at": revalidated_at})
+            current["validation_history"] = history
+            current["validation"] = {**validation, "revalidated": True}
+            current["validation_status"] = validation["status"]
+            current["revalidated_at"] = revalidated_at
+
+        try:
+            updated = store.mutate_run(run["run_id"], apply)
+        except _ReportChanged:
+            raise HTTPException(409, "The report changed while it was being re-validated; try again.") from None
+        except Exception as exc:  # noqa: BLE001 — the atomic write leaves the stored run unchanged
+            logger.exception("saving re-validation of %s failed", rid)
+            raise HTTPException(500, f"The new validation result could not be saved ({type(exc).__name__}); "
+                                     "the stored validation was not changed.") from exc
+        if updated is None:
+            raise HTTPException(404, "Experiment not found.")
+        stored = updated["analyses"][eid]
+        store.log_activity("analyzer", "revalidate_rca", validation["status"], eid,
+                           {"run_id": run["run_id"], "experiment_id": eid,
+                            "validator_version": validation["validator_version"],
+                            "previous_status": (previous.get("value") or {}).get("status")})
+        return RevalidationResult(
+            experiment_record_id=rid, experiment_id=eid, report_id=rid,
+            validation_status=validation["status"], validator_version=validation["validator_version"],
+            revalidated_at=revalidated_at, validation=stored["validation"],
+            previous_validation=previous.get("value"), validation_history=stored["validation_history"])
+
+    @api.get("/experiments/{rid}/analysis", response_model=AnalysisStatusView)
+    def analysis_status(rid: str) -> AnalysisStatusView:
+        """Lightweight status/result view for the Resilience Analysis Agent page."""
+        d = get_experiment(rid)
+        return AnalysisStatusView(
+            experiment_record_id=rid, analysis_status=d.analysis_status, job=d.analysis_job,
+            can_analyze=d.can_analyze, analyze_unavailable_reason=d.analyze_unavailable_reason,
+            evidence=d.evidence, rca=d.rca,
         )
 
     @api.post("/experiments/{rid}/analyze", response_model=JobView)
     def analyze(rid: str) -> dict[str, Any]:
+        """Explicitly start (or retry after failure) the Resilience Analysis Agent.
+
+        Uses the experiment's saved result and evidence only: no experiment is run and
+        no fault is injected. 409 when an analysis is already running or an RCA exists.
+        """
         detail = get_experiment(rid)
         if not detail.can_analyze:
             raise HTTPException(409, detail.analyze_unavailable_reason or "Analysis not possible.")
-        return jobs.start_analysis(rid, detail.summary.run_id, detail.summary.experiment_id)
+        try:
+            return jobs.start_analysis(rid, detail.summary.run_id, detail.summary.experiment_id)
+        except AnalysisInProgress as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    # ── multi-experiment analysis (same agent, sequential) ───
+    def _batch_view(batch: dict[str, Any], include_report: bool = True) -> BatchView:
+        items = []
+        running = jobs.analysing_record_ids()
+        for item in batch.get("experiments") or []:
+            live = None
+            got = store.get_record(item["record_id"])
+            if got:
+                live = _analysis_status(_rca_for(store, got[0], item["experiment_id"]),
+                                        item["record_id"] in running)
+            items.append({**item, "analysis_status": live})
+        statuses = [i.get("status") for i in items]
+        cons = dict(batch.get("consolidated") or {}) or None
+        if cons is not None:
+            if cons.get("status") == "completed":
+                cons["report_id"] = CONSOLIDATED_REPORT_PREFIX + batch["batch_id"]
+            if not include_report:
+                cons.pop("rca_markdown", None)
+                cons.pop("raw_llm_output", None)
+        job = jobs.get(batch["job_id"]) if batch.get("job_id") else None
+        if job is not None:
+            job.pop("logs", None)
+        return BatchView(**{
+            **{k: v for k, v in batch.items() if k not in ("experiments", "consolidated", "progress")},
+            "experiments": items,
+            "consolidated": cons,
+            "job": job if job and job["status"] in ("queued", "running") else None,
+            "progress": {
+                "total": len(items),
+                "completed": sum(s in ("completed", "reused") for s in statuses),
+                "failed": sum(s == "failed" for s in statuses),
+                "running": sum(s == "running" for s in statuses),
+                "pending": sum(s == "pending" for s in statuses),
+            },
+            "can_retry": batch.get("status") in ("partially_failed", "failed", "interrupted"),
+        })
+
+    def _get_batch_or_404(batch_id: str) -> dict[str, Any]:
+        batch = store.get_batch(batch_id)
+        if batch is None:
+            raise HTTPException(404, "Analysis batch not found.")
+        return batch
+
+    def _batch_running() -> dict[str, Any] | None:
+        return next((b for b in store.list_batches() if b.get("status") in ("queued", "running")), None)
+
+    def _start_or_409(batch: dict[str, Any], discard_on_conflict: bool) -> None:
+        try:
+            jobs.start_batch(batch)
+        except AnalysisInProgress as exc:
+            if discard_on_conflict:
+                store.discard_batch(batch["batch_id"])
+            raise HTTPException(409, str(exc)) from exc
+
+    @api.get("/analysis-batches", response_model=list[BatchView])
+    def list_batches() -> list[BatchView]:
+        return [_batch_view(b, include_report=False) for b in store.list_batches()]
+
+    @api.get("/analysis-batches/{batch_id}", response_model=BatchView)
+    def get_batch(batch_id: str) -> BatchView:
+        return _batch_view(_get_batch_or_404(batch_id))
+
+    @api.post("/analysis-batches", response_model=BatchView)
+    def create_batch(body: BatchCreate) -> BatchView:
+        """Explicitly analyse up to five experiments one after the other, then consolidate.
+
+        Experiments that already have a completed RCA are reused unless listed in
+        ``regenerate_ids``. Nothing is executed and no fault is injected.
+        """
+        active = _batch_running()
+        if active:
+            raise HTTPException(409, f"Multi-experiment analysis {active['batch_id']} is still running; "
+                                     "wait for it to finish.")
+        experiments = []
+        for rid in body.record_ids:
+            got = store.get_record(rid)
+            if got is None:
+                raise HTTPException(404, f"Experiment {rid} not found.")
+            run, result = got
+            eid = result["experiment_id"]
+            reason = _ineligible_reason(run, store.experiment_config(run, eid))
+            if reason:
+                raise HTTPException(422, f"{eid}: {reason}")
+            ra = result.get("resilience_assessment") or {}
+            rca = _rca_for(store, run, eid)
+            item = {
+                "record_id": rid, "run_id": run["run_id"], "experiment_id": eid,
+                "target_service": result.get("target_service"), "fault_type": result.get("fault_type"),
+                "overall_score": ra.get("overall_score"), "classification": ra.get("classification"),
+                "executed_at": result.get("started_at") or None,
+                "mode": "analyse", "status": "pending", "stage": None, "error": None,
+                "report_id": None, "report_path": None, "validation_status": None,
+                "generated_at": None, "started_at": None, "finished_at": None,
+            }
+            if rca and rca.get("status") == "completed":
+                if rid in body.regenerate_ids:
+                    item["mode"] = "regenerate"
+                else:   # reuse the existing report; never regenerate automatically
+                    item.update(mode="reuse", status="reused", report_id=rca.get("report_id"),
+                                report_path=rca.get("report_path"),
+                                validation_status=rca.get("validation_status"),
+                                generated_at=rca.get("generated_at"))
+            experiments.append(item)
+        batch_id = new_id("batch")
+        batch = {
+            "batch_id": batch_id, "status": "queued", "created_at": utc_now(), "started_at": None,
+            "finished_at": None, "attempts": 0, "job_id": None, "stage": None, "message": None,
+            "current_record_id": None, "current_index": None, "error": None,
+            "experiments": experiments, "consolidated": {"status": "not_started"},
+        }
+        store.save_batch(batch)
+        _start_or_409(batch, discard_on_conflict=True)
+        return _batch_view(store.get_batch(batch_id) or batch)
+
+    @api.post("/analysis-batches/{batch_id}/retry", response_model=BatchView)
+    def retry_batch(batch_id: str) -> BatchView:
+        """Continue a batch: only failed / not-started experiments are analysed again;
+        successful individual reports are kept. Then the consolidated report is generated."""
+        batch = _get_batch_or_404(batch_id)
+        if batch.get("status") in ("queued", "running"):
+            raise HTTPException(409, "This analysis batch is still running.")
+        if batch.get("status") == "completed":
+            raise HTTPException(409, "This analysis batch already completed; nothing to retry.")
+        active = _batch_running()
+        if active:
+            raise HTTPException(409, f"Multi-experiment analysis {active['batch_id']} is still running.")
+        for item in batch["experiments"]:
+            if item.get("status") in ("completed", "reused"):
+                continue
+            got = store.get_record(item["record_id"])
+            if got is None:
+                raise HTTPException(422, f"{item['experiment_id']}: experiment no longer exists.")
+            reason = _ineligible_reason(got[0], store.experiment_config(got[0], item["experiment_id"]))
+            if reason:
+                raise HTTPException(422, f"{item['experiment_id']}: {reason}")
+
+        def reset(b: dict[str, Any]) -> None:
+            for item in b["experiments"]:
+                if item.get("status") not in ("completed", "reused"):
+                    item.update(status="pending", stage=None, error=None, finished_at=None)
+            b["consolidated"] = {"status": "not_started"}
+            b.update(status="queued", error=None, finished_at=None, message=None)
+        batch = store.mutate_batch(batch_id, reset) or batch
+        _start_or_409(batch, discard_on_conflict=False)
+        return _batch_view(store.get_batch(batch_id) or batch)
 
     @api.get("/runs")
     def list_runs() -> list[dict[str, Any]]:
@@ -586,6 +887,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     missing_sections=missing_sections(md), size_bytes=len(md.encode("utf-8")),
                     markdown=md, present_sections=_present_sections(md),
                 ))
+        for batch in store.list_batches():
+            cons = batch.get("consolidated") or {}
+            if cons.get("report_path"):
+                referenced.add(str(Path(cons["report_path"]).resolve()))
+            if cons.get("status") != "completed":
+                continue
+            md = cons.get("rca_markdown") or ""
+            out.append(ReportDetail(
+                report_id=CONSOLIDATED_REPORT_PREFIX + batch["batch_id"], kind="consolidated",
+                title=f"StackTester Consolidated Resilience Analysis: {batch['batch_id']}",
+                experiment_id=None, experiment_record_id=None, generated_at=cons.get("generated_at"),
+                missing_sections=cons.get("missing_sections") or [], size_bytes=len(md.encode("utf-8")),
+                markdown=md, present_sections=_present_sections(md),
+            ))
         legacy = store.legacy_run()
         legacy_ids = {r.get("experiment_id") for r in (legacy or {}).get("results", [])}
         for path in store.report_files():
@@ -609,6 +924,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             name = report_id[len(FILE_REPORT_PREFIX):]
             if not store.report_file(name):
                 raise HTTPException(404, "Report not found.")
+        elif report_id.startswith(CONSOLIDATED_REPORT_PREFIX):
+            if not store.get_batch(report_id[len(CONSOLIDATED_REPORT_PREFIX):]):
+                raise HTTPException(404, "Report not found.")
         elif not store.get_record(report_id):
             raise HTTPException(404, "Report not found.")
         for r in _report_index():
@@ -631,6 +949,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if r.kind == "run":
             body = f"# {r.title}\n_Generated: {r.generated_at}_\n\n{r.markdown}"
             filename = f"stacktester_report_{r.experiment_id}.md"
+        elif r.kind == "consolidated":
+            body = f"# {r.title}\n_Generated: {r.generated_at}_\n\n{r.markdown}"
+            filename = f"stacktester_consolidated_{r.report_id[len(CONSOLIDATED_REPORT_PREFIX):]}.md"
         else:
             body, filename = r.markdown, r.title
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", filename)

@@ -1,4 +1,10 @@
-"""Resilience Test Executor (deterministic LangGraph workflow) — runs resilience tests from a ResilienceTestPlan against live toxiproxy sidecars."""
+"""Resilience Test Executor (deterministic LangGraph workflow) — runs resilience tests from a ResilienceTestPlan against live toxiproxy sidecars.
+
+The executor never calls an LLM. For each experiment it runs the test, verifies
+cleanup, then saves the evidence the Resilience Analysis Agent needs (the result
+plus the experiment-window service logs). Analysis is started separately and
+only on explicit request (dashboard "Start Analysis" or ``run_executor.py --analyze``).
+"""
 from __future__ import annotations
 
 import logging
@@ -18,7 +24,7 @@ from tenacity import (
     wait_exponential,
 )
 
-from stacktester.analyzer import AnalysisFailed, analyze_experiment
+from stacktester import evidence as evidence_mod
 from stacktester.metrics import (
     ExperimentMetrics,
     calculate_experiment_metrics,
@@ -693,7 +699,8 @@ class ExecutorState(TypedDict, total=False):
     experiments: list[dict[str, Any]]
     current_index: int
     results: list[dict[str, Any]]
-    analyses: list[dict[str, Any]]
+    # Saved per experiment by node_collect_evidence: {experiment_id, logs}
+    evidence: list[dict[str, Any]]
     report: dict[str, Any]
     error: str | None
     # Reliability settings (all optional; module defaults apply)
@@ -933,42 +940,38 @@ def node_execute_experiment(state: ExecutorState) -> ExecutorState:
     return update
 
 
-def node_analyze(state: ExecutorState) -> ExecutorState:
-    """Collect docker logs, send to LLM for RCA, save markdown report."""
+def node_collect_evidence(state: ExecutorState) -> ExecutorState:
+    """Save the experiment's service logs (read-only ``docker compose logs``) with its result.
+
+    Runs after the experiment's own cleanup and recovery observation. It never calls
+    an LLM and never touches Toxiproxy: the saved evidence is what the Resilience
+    Analysis Agent later loads when the user explicitly starts an analysis.
+    """
     results = state.get("results", [])
+    idx = state["current_index"]
+    saved = list(state.get("evidence") or [])
     if not results:
-        return {"current_index": state["current_index"] + 1}
+        return {"current_index": idx + 1}
 
     last_result = results[-1]
-    idx = state["current_index"]
-    exp = ResilienceTest(**state["experiments"][idx])
-    compose_dir = state.get("compose_project_dir")
-
-    logger.info("node: analyze %s", exp.experiment_id)
-
+    experiment_id = last_result.get("experiment_id") or state["experiments"][idx]["experiment_id"]
+    logger.info("node: collect_evidence %s", experiment_id)
     try:
-        # The model comes from stacktester.llm_config (the same factory the dashboard uses).
-        analysis = analyze_experiment(
-            experiment=exp,
-            result=last_result,
-            compose_project_dir=compose_dir,
-            source="executor",
-        )
-    except AnalysisFailed as exc:
-        analysis = exc.record
-    except Exception as exc:
-        logger.error("Analysis failed for %s: %s", exp.experiment_id, exc)
-        analysis = {
-            "experiment_id": exp.experiment_id,
-            "status": "failed",
-            "rca_markdown": f"Analysis failed: {exc}",
-            "report_path": "",
-            "error": str(exc),
-        }
-
-    analyses = list(state.get("analyses") or [])
-    analyses.append(analysis)
-    return {"analyses": analyses, "current_index": idx + 1}
+        window = evidence_mod.experiment_window(last_result)
+        logs = evidence_mod.collect_window_logs(
+            window, compose_project_dir=state.get("compose_project_dir"))
+        snapshot = evidence_mod.log_evidence_to_dict(logs)
+        lines = sum(len(s["lines"]) for s in snapshot["services"].values())
+        logger.info("evidence: saved %d log line(s) from %d service(s) for %s",
+                    lines, len(snapshot["services"]), experiment_id)
+    except Exception as exc:  # evidence collection must never abort the run
+        logger.warning("evidence: could not collect logs for %s: %s", experiment_id, exc)
+        snapshot = {"version": evidence_mod.SAVED_EVIDENCE_VERSION,
+                    "collected_at": datetime.now(timezone.utc).isoformat(),
+                    "window": None, "services": {},
+                    "limitations": [f"Service logs could not be collected after execution: {exc}"]}
+    saved.append({"experiment_id": experiment_id, "logs": snapshot})
+    return {"evidence": saved, "current_index": idx + 1}
 
 
 def node_final_cleanup(state: ExecutorState) -> ExecutorState:
@@ -1041,14 +1044,14 @@ def build_executor_graph() -> StateGraph:
 
     workflow.add_node("load_plan", node_load_plan)
     workflow.add_node("execute_experiment", node_execute_experiment)
-    workflow.add_node("analyze_experiment", node_analyze)
+    workflow.add_node("collect_evidence", node_collect_evidence)
     workflow.add_node("final_cleanup", node_final_cleanup)
     workflow.add_node("summarize", node_summarize)
 
     workflow.set_entry_point("load_plan")
     workflow.add_conditional_edges("load_plan", _should_continue)
-    workflow.add_edge("execute_experiment", "analyze_experiment")
-    workflow.add_conditional_edges("analyze_experiment", _should_continue)
+    workflow.add_edge("execute_experiment", "collect_evidence")
+    workflow.add_conditional_edges("collect_evidence", _should_continue)
     workflow.add_edge("final_cleanup", "summarize")
     workflow.add_edge("summarize", END)
 

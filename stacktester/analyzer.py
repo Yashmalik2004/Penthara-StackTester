@@ -11,6 +11,10 @@ Pipeline (``analyze_experiment``):
    enforced; the narrative is validated against the evidence
    (``stacktester.rca_validation``) without being rewritten.
 4. The report and its provenance metadata are persisted.
+
+The analysis runs only when explicitly requested (dashboard "Start Analysis" or
+``run_executor.py --analyze``); the executor never calls it. Logs are normally the
+ones the executor saved right after the experiment (``saved_logs``).
 """
 from __future__ import annotations
 
@@ -24,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -41,7 +45,7 @@ COMPOSE_SERVICES = evidence_mod.COMPOSE_SERVICES
 REPORTS_DIR = Path("reports")
 
 # Bump whenever RCA_SYSTEM_PROMPT or the evidence layout sent to the LLM changes.
-PROMPT_VERSION = "2.1"
+PROMPT_VERSION = "2.2"
 
 
 RCA_SYSTEM_PROMPT = """\
@@ -153,10 +157,35 @@ MANDATORY EVIDENCE RULES:
     limits confidence. If log timestamps were not restricted to the experiment
     window, say that the logs may include unrelated events.
 
+RESILIENCE CLASSIFICATION RULES (apply to every section):
+A. The classification is assigned ONLY by the deterministic Python resilience
+   engine and is given to you under "Authoritative Resilience Classification".
+   Never assign, infer, upgrade, downgrade or rename it yourself.
+B. Use that exact label (e.g. RESILIENT, PARTIALLY_RESILIENT, NON_RESILIENT,
+   INCONCLUSIVE, NOT_APPLICABLE) whenever you state the experiment's
+   classification, and state the same label in the Executive Summary and in the
+   Resilience Assessment. Never use a different label, or "resilient" as a
+   verdict, anywhere else in the report (summary, root cause, recommendations).
+C. A healthy final health check (HTTP 200 / status "healthy") is NOT evidence that
+   the experiment is RESILIENT. Never write that the experiment, system or
+   application is resilient because the health check passed.
+D. Service recovery is a separate dimension from the overall classification. A
+   service can recover fully (recovery_status "recovered") while the experiment is
+   PARTIALLY_RESILIENT or NON_RESILIENT, e.g. because performance or availability
+   degraded during the fault. Describe recovery as recovery, never as resilience.
+E. Never contradict the supplied overall score, the dimension scores or the
+   classification. When it helps, explain which dimension scores kept the
+   experiment from a higher classification.
+F. You may mention another classification only to explain it (e.g. "would have
+   required a higher performance score to be RESILIENT", "is not RESILIENT");
+   phrase such references so they cannot be read as the experiment's result.
+
 Write in professional technical English. Use EXACTLY this Markdown structure:
 
 ## 1. Executive Summary
-Short explanation of the experiment and its outcome.
+Short explanation of the experiment and its outcome. State the deterministic
+classification and overall score exactly as supplied, and keep health-check
+status and recovery separate from that classification.
 
 ## 2. Experiment Configuration
 Experiment ID, target service, fault type, injected fault parameters,
@@ -199,7 +228,8 @@ Confidence: LOW / MEDIUM / HIGH — with a brief justification.
 ## 11. Resilience Assessment
 Do NOT write a score table here: the score summary table is inserted
 automatically above your text. Explain, using the provided assessment JSON:
-the overall score and classification (quote them exactly); for each dimension
+the overall score and classification (quote them exactly, identical to the
+Executive Summary); for each dimension
 (availability, performance, recovery, fault containment) what its score means
 and which evidence produced it, or why it is unavailable; any overrides
 applied; and every warning. Note that the health-check status is reported
@@ -509,6 +539,26 @@ def _logs_block(service_logs: dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
+def authoritative_classification_block(assessment: dict[str, Any] | None) -> str:
+    """The deterministic verdict, stated first so the narrative cannot drift from it."""
+    if not assessment:
+        return ("## Authoritative Resilience Classification\n"
+                "No deterministic resilience assessment is available for this experiment. "
+                "Do not assign a classification; say that it was not assessed.")
+    dims = ", ".join(f"{label.lower()} {_fmt(assessment.get(f'{key}_score'))}"
+                     for key, label in RESILIENCE_DIMENSIONS)
+    return (
+        "## Authoritative Resilience Classification (deterministic Python engine; source of truth)\n"
+        f"- Classification: {assessment.get('classification') or 'N/A'}\n"
+        f"- Overall score: {_fmt(assessment.get('overall_score'))}/100\n"
+        f"- Dimension scores: {dims}\n"
+        f"- Health-check status (reported separately, does not decide the classification): "
+        f"{assessment.get('health_check_status') or 'N/A'}\n"
+        "Use exactly this classification throughout the report. A healthy health check or a "
+        "successful recovery does not change it."
+    )
+
+
 def build_user_message(experiment: ResilienceTest, result: dict[str, Any],
                        evidence: dict[str, Any], table: str) -> str:
     """Render the structured evidence object as the LLM's input (every part of it)."""
@@ -521,6 +571,7 @@ def build_user_message(experiment: ResilienceTest, result: dict[str, Any],
         return json.dumps(value, indent=2, default=str)
 
     return (
+        f"{authoritative_classification_block(evidence.get('resilience_assessment'))}\n\n"
         f"## Experiment Configuration\n{_experiment_description(experiment)}\n\n"
         f"## Execution Result and Health Check\n{_result_description(result)}\n\n"
         "## Experiment Timeline (UTC; basis = recorded | derived | unavailable)\n"
@@ -601,24 +652,68 @@ def _as_log_evidence(logs: Any) -> evidence_mod.LogEvidence | None:
     return evidence_mod.log_evidence_from_text({k: str(v) for k, v in dict(logs).items()})
 
 
+def revalidate_report(experiment: ResilienceTest, result: dict[str, Any],
+                      report: dict[str, Any], saved_logs: dict[str, Any]) -> dict[str, Any]:
+    """Run the current deterministic validator on an existing, stored RCA report.
+
+    Rebuilds the same evidence object the report was generated from (stored result
+    + the experiment's saved logs) and validates the stored text. Never calls the
+    LLM, never reads Docker, never modifies the report, result or evidence.
+    The LLM's unmodified reply is validated when it was stored (reports whose
+    validation did not pass); otherwise the stored final report is used.
+    """
+    markdown = report.get("rca_markdown") or ""
+    llm_text = report.get("raw_llm_output") or markdown
+    metrics = extract_metrics(result)
+    evidence = evidence_mod.build_evidence(
+        experiment, result, metrics=metrics, resilience=extract_resilience(result),
+        probe_errors=summarize_probe_errors(result),
+        logs=evidence_mod.log_evidence_from_dict(saved_logs))
+    validation = rca_validation.validate_rca(llm_text, markdown, evidence, REQUIRED_SECTIONS)
+    validation["validated_text"] = "raw_llm_output" if report.get("raw_llm_output") else "final_report"
+    return validation
+
+
+# Progress stages reported (in this order) while an analysis runs. Each is reported
+# when that step actually starts; nothing is reported ahead of the work.
+ANALYSIS_STAGES = (
+    "loading_evidence", "evaluating_metrics", "examining_logs",
+    "generating_rca", "validating", "saving",
+)
+
+ProgressCallback = Callable[[str], None]
+
+
+def _report(progress: ProgressCallback | None, stage: str) -> None:
+    if progress is not None:
+        try:
+            progress(stage)
+        except Exception:  # noqa: BLE001 — progress display must never break analysis
+            logger.debug("progress callback failed for stage %s", stage, exc_info=True)
+
+
 def generate_rca_detailed(
     experiment: ResilienceTest,
     result: dict[str, Any],
     logs: Any,
     model: Any | None = None,
+    progress: ProgressCallback | None = None,
 ) -> RCAGeneration:
     """Build the evidence, call the LLM once, enforce deterministic sections, validate."""
     if model is None:
         model = llm_config.create_analyzer_model()
 
+    _report(progress, "evaluating_metrics")
     metrics = extract_metrics(result)
     table = format_performance_table(metrics)
     resilience = extract_resilience(result)
+    _report(progress, "examining_logs")
     evidence = evidence_mod.build_evidence(
         experiment, result, metrics=metrics, resilience=resilience,
         probe_errors=summarize_probe_errors(result), logs=_as_log_evidence(logs))
     user_msg = build_user_message(experiment, result, evidence, table)
 
+    _report(progress, "generating_rca")
     t0 = time.perf_counter()
     response = model.invoke([
         SystemMessage(content=RCA_SYSTEM_PROMPT),
@@ -627,6 +722,7 @@ def generate_rca_detailed(
     llm_seconds = time.perf_counter() - t0
     content = response.content if isinstance(response.content, str) else str(response.content)
 
+    _report(progress, "validating")
     # Guarantee the numbers in the report are the measured ones, not LLM transcriptions.
     markdown = enforce_performance_table(content, table)
     markdown = enforce_resilience_section(markdown, format_resilience_section(resilience))
@@ -712,7 +808,8 @@ def _temperature(value: float) -> float | None:
 def _metadata(config: llm_config.AnalyzerLLMConfig | None, *, source: str, status: str,
               started: datetime, t0: float, validation_status: str | None,
               llm: dict[str, Any] | None = None, llm_seconds: float | None = None,
-              generated_at: str | None = None) -> dict[str, Any]:
+              generated_at: str | None = None,
+              prompt_version: str | None = None) -> dict[str, Any]:
     llm = llm or {}
     if config is not None:
         provider, model, temperature = config.provider, config.model, _temperature(config.temperature)
@@ -724,7 +821,7 @@ def _metadata(config: llm_config.AnalyzerLLMConfig | None, *, source: str, statu
         "model": model,
         "response_model": llm.get("response_model"),
         "temperature": temperature,
-        "prompt_version": PROMPT_VERSION,
+        "prompt_version": prompt_version or PROMPT_VERSION,
         "evidence_schema_version": evidence_mod.EVIDENCE_SCHEMA_VERSION,
         "validator_version": rca_validation.VALIDATOR_VERSION,
         "started_at": started.isoformat(),
@@ -750,10 +847,13 @@ def analyze_experiment(
     source: str = "executor",
     config: llm_config.AnalyzerLLMConfig | None = None,
     log_runner: Any | None = None,
+    saved_logs: Any | None = None,
+    progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """
     Full analysis pipeline for one experiment:
-    1. Collect service logs for the experiment's own time window
+    1. Load the service logs saved by the executor (``saved_logs``), or collect
+       them for the experiment's own time window when none were saved
     2. Build the structured evidence and generate the RCA with the configured LLM
     3. Validate the narrative against the evidence
     4. Save the markdown report (never overwriting an existing file)
@@ -778,15 +878,23 @@ def analyze_experiment(
                 config.provider, config.model, config.temperature, PROMPT_VERSION)
 
     # 1. Experiment-window logs
-    window = evidence_mod.experiment_window(result)
-    logs = evidence_mod.collect_window_logs(window, compose_project_dir=compose_project_dir,
-                                            runner=log_runner)
-    logger.info("Collected logs from %d services (window %s → %s)", len(logs.services),
-                evidence_mod.iso(window.since) or "n/a", evidence_mod.iso(window.until) or "n/a")
+    _report(progress, "loading_evidence")
+    if saved_logs is not None:
+        logs = (saved_logs if isinstance(saved_logs, evidence_mod.LogEvidence)
+                else evidence_mod.log_evidence_from_dict(saved_logs))
+        window = logs.window
+        logger.info("Loaded saved logs from %d services (collected %s)", len(logs.services),
+                    logs.collected_at or "n/a")
+    else:
+        window = evidence_mod.experiment_window(result)
+        logs = evidence_mod.collect_window_logs(window, compose_project_dir=compose_project_dir,
+                                                runner=log_runner)
+        logger.info("Collected logs from %d services (window %s → %s)", len(logs.services),
+                    evidence_mod.iso(window.since) or "n/a", evidence_mod.iso(window.until) or "n/a")
 
     # 2–3. LLM RCA + validation
     try:
-        gen = generate_rca_detailed(experiment, result, logs, model=model)
+        gen = generate_rca_detailed(experiment, result, logs, model=model, progress=progress)
     except Exception as exc:
         raise _failure(experiment, exc, config, source, started, t0) from exc
     generated_at = datetime.now(timezone.utc).isoformat()
@@ -798,6 +906,7 @@ def analyze_experiment(
                          llm_seconds=gen.llm_seconds, generated_at=generated_at)
 
     # 4. Save report
+    _report(progress, "saving")
     report_path = save_rca_report(experiment.experiment_id, gen.markdown,
                                   reports_dir=reports_dir, provenance=metadata)
     metadata["duration_seconds"] = round(time.perf_counter() - t0, 3)

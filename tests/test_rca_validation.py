@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+
+import pytest
 from typing import Any
 
 from stacktester import analyzer
@@ -287,3 +289,110 @@ def test_change_between_two_rates_in_one_sentence_is_not_an_error() -> None:
     md = report(**{"4. Performance Impact":
                    "During the fault the success rate dropped from 100.0% to 0.0%."})
     assert "rates" not in codes(run(md, ev))
+
+
+# ── Classification consistency (deterministic engine is the source of truth) ──
+
+def _with_class(classification: str, overall: float) -> dict[str, Any]:
+    ev = make_evidence()
+    ev["resilience_assessment"] = {**ev["resilience_assessment"], "classification": classification,
+                                   "overall_score": overall}
+    return ev
+
+
+def test_partially_resilient_reported_as_resilient_fails() -> None:
+    # The Redis bandwidth incident: 70/100, performance 0, healthy and recovered.
+    v = run(report(**{"1. Executive Summary":
+                      "Experiment exp-redis-latency-01 is RESILIENT because availability stayed "
+                      "above 99% throughout the fault."}))
+    assert v["status"] == FAILED
+    msgs = [i["message"] for i in v["errors"] if i["check"] == "classification"]
+    assert msgs and "RESILIENT" in msgs[0] and "PARTIALLY_RESILIENT" in msgs[0]
+
+
+def test_non_resilient_reported_as_resilient_fails() -> None:
+    ev = _with_class("NON_RESILIENT", 30.0)
+    ev["resilience_assessment"]["availability_score"] = 0.0
+    v = run(report(**{
+        "1. Executive Summary":
+            "Experiment exp-redis-latency-01 was classified as RESILIENT.",
+        "11. Resilience Assessment": "The overall score of 30.0 yields NON_RESILIENT."}), ev)
+    assert v["status"] == FAILED
+    assert {"classification", "classification_consistency"} <= codes(v)
+
+
+def test_resilient_reported_as_resilient_passes() -> None:
+    ev = _with_class("RESILIENT", 90.0)
+    ev["resilience_assessment"]["performance_score"] = 75.0
+    v = run(report(**{
+        "1. Executive Summary": "Experiment exp-redis-latency-01 injected 300 ms of latency into "
+                                "Redis; the deterministic classification is RESILIENT.",
+        "11. Resilience Assessment": "The overall score of 90.0 yields RESILIENT. The availability "
+                                    "score of 100 reflects no failed requests; the performance "
+                                    "score of 75.0 reflects the latency increase."}), ev)
+    assert v["status"] == PASSED, v["errors"] + v["warnings"]
+
+
+def test_healthy_health_check_does_not_make_the_experiment_resilient() -> None:
+    v = run(report(**{"1. Executive Summary":
+                      "Experiment exp-redis-latency-01 ended with a healthy final health check, "
+                      "so the experiment was resilient; it is PARTIALLY_RESILIENT on paper."}))
+    assert v["status"] == FAILED and "health_inference" in codes(v)
+
+
+def test_successful_recovery_does_not_imply_overall_resilience() -> None:
+    v = run(report(**{"5. Recovery Analysis":
+                      "Observed: recovery_status recovered, recovery_time_seconds 0.395 s, which "
+                      "shows the system is resilient."}))
+    assert v["status"] == FAILED and "health_inference" in codes(v)
+
+    # Stating recovery and the classification separately is correct.
+    ok = run(report(**{"5. Recovery Analysis":
+                       "Observed: recovery_status recovered, recovery_time_seconds 0.395 s. Redis "
+                       "recovered fully, but the experiment remains PARTIALLY_RESILIENT because "
+                       "the performance score is 0.0."}))
+    assert ok["status"] == PASSED, ok["errors"] + ok["warnings"]
+
+
+def test_executive_summary_and_final_assessment_cannot_disagree() -> None:
+    ev = _with_class("NON_RESILIENT", 30.0)
+    v = run(report(**{
+        "1. Executive Summary": "Experiment exp-redis-latency-01 is NON_RESILIENT.",
+        "11. Resilience Assessment": "The overall score of 30.0 yields PARTIALLY_RESILIENT."}), ev)
+    assert v["status"] == FAILED
+    consistency = [i for i in v["errors"] if i["check"] == "classification_consistency"]
+    assert consistency and "Executive Summary states NON_RESILIENT" in consistency[0]["message"]
+
+    v = run(report(**{"11. Resilience Assessment":
+                      "Availability and recovery were strong. The performance score of 0.0 "
+                      "reflects the latency increase."}))
+    assert "classification_consistency" in codes(v, "warnings")
+
+
+@pytest.mark.parametrize("sentence", [
+    "Experiment exp-redis-latency-01 is PARTIALLY_RESILIENT, not RESILIENT, despite the healthy "
+    "final health check.",
+    "Experiment exp-redis-latency-01 is PARTIALLY_RESILIENT; it would have been RESILIENT only "
+    "with a higher performance score.",
+    "Experiment exp-redis-latency-01 is PARTIALLY_RESILIENT. A higher performance score is "
+    "required for RESILIENT.",
+    "Experiment exp-redis-latency-01 is PARTIALLY_RESILIENT. The engine distinguishes RESILIENT, "
+    "PARTIALLY_RESILIENT and NON_RESILIENT outcomes.",
+    "Experiment exp-redis-latency-01 is PARTIALLY_RESILIENT rather than NON_RESILIENT because no "
+    "request failed.",
+    "Experiment exp-redis-latency-01 is PARTIALLY_RESILIENT; the final health check was healthy "
+    "and Redis recovered, but neither decides the classification.",
+])
+def test_explanatory_references_to_other_classifications_pass(sentence: str) -> None:
+    v = run(report(**{"1. Executive Summary": sentence}))
+    assert v["status"] == PASSED, v["errors"] + v["warnings"]
+
+
+def test_existing_valid_report_still_passes_with_new_checks() -> None:
+    v = run(report())
+    assert v["status"] == PASSED, v["errors"] + v["warnings"]
+    names = {c["name"]: c["status"] for c in v["checks"]}
+    assert names["classification_consistency"] == "passed" and names["health_inference"] == "passed"
+    # Earlier checks are all still present.
+    assert {"experiment_id", "target_service", "fault_type", "scores", "recovery_status",
+            "success_error_rates", "numeric_claims", "required_sections"} <= set(names)

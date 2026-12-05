@@ -8,7 +8,7 @@ import { JobStatusBadge } from "./status";
 
 const VISIBLE_STAGES = [
   "loading_plan", "cooldown", "preflight", "baseline", "injecting_fault", "during_fault",
-  "health_check", "cleanup", "recovery", "analysis", "verifying_cleanup", "summarizing",
+  "health_check", "cleanup", "recovery", "collecting_evidence", "verifying_cleanup", "summarizing",
 ];
 
 export function JobMonitor({ job, showLogs = true }: { job: Job; showLogs?: boolean }) {
@@ -41,9 +41,9 @@ export function JobMonitor({ job, showLogs = true }: { job: Job; showLogs?: bool
         {job.current_experiment ? (
           <span className="truncate font-mono text-xs text-ink-2">{job.current_experiment}</span>
         ) : null}
-        <span className="ml-auto tabular-nums text-ink-3">{Math.round(job.progress * 100)}%</span>
+        {job.kind !== "analysis" && job.kind !== "batch" ? <span className="ml-auto tabular-nums text-ink-3">{Math.round(job.progress * 100)}%</span> : null}
       </div>
-      <Progress value={job.progress} />
+      {job.kind !== "analysis" && job.kind !== "batch" ? <Progress value={job.progress} /> : null}
 
       {isExec ? (
         <ol className="grid grid-cols-3 gap-1.5 sm:grid-cols-5 lg:grid-cols-9">

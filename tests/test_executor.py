@@ -412,12 +412,13 @@ def test_result_is_json_serializable(h: Harness) -> None:
 def test_graph_compiles_and_executes_end_to_end(
     h: Harness, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from stacktester import llm_config
+
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setattr(
-        executor, "analyze_experiment",
-        lambda **kw: {"experiment_id": kw["experiment"].experiment_id,
-                      "rca_markdown": "stub", "report_path": ""},
-    )
+
+    def no_llm(*a: Any, **kw: Any) -> Any:
+        raise AssertionError("executor completion must not start the Resilience Analysis Agent")
+    monkeypatch.setattr(llm_config, "create_analyzer_model", no_llm)
     exps = [_experiment("latency", duration=4), _experiment("partition", duration=2, target="postgres")]
     plan = {"summary": "test plan", "total_experiments": 2, "experiments": exps,
             "execution_order": [e["experiment_id"] for e in exps]}
@@ -429,7 +430,9 @@ def test_graph_compiles_and_executes_end_to_end(
     report = out["report"]
     assert report["total_experiments"] == 2
     assert report["overall_status"].startswith("PARTIALLY RESILIENT")
-    assert [a["rca_markdown"] for a in out["analyses"]] == ["stub", "stub"]
+    assert "analyses" not in out                               # no automatic analysis
+    assert [e["experiment_id"] for e in out["evidence"]] == [e["experiment_id"] for e in exps]
+    assert all("services" in e["logs"] for e in out["evidence"])   # evidence saved for later
     for r in report["results"]:
         assert len(r["observations"]["baseline"]) == 3
         assert r["observations"]["during_fault"]
@@ -674,10 +677,6 @@ def test_other_faults_use_default_payload(h: Harness) -> None:
 
 
 def test_graph_runs_cooldown_and_final_sweep(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(executor, "analyze_experiment",
-                        lambda **kw: {"experiment_id": kw["experiment"].experiment_id,
-                                      "rca_markdown": "stub", "report_path": ""})
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     exps = [_experiment("latency", duration=2), _experiment("partition", duration=2, target="postgres")]
     plan = {"summary": "p", "total_experiments": 2, "experiments": exps,
             "execution_order": [e["experiment_id"] for e in exps]}

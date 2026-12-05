@@ -314,6 +314,76 @@ def log_evidence_from_text(logs: Mapping[str, str], window: LogWindow | None = N
     return evidence
 
 
+# ── Persistence of collected logs (saved by the executor, loaded for analysis) ──
+
+SAVED_EVIDENCE_VERSION = "1.0"
+SAVED_LINES_PER_SERVICE = 4000    # keeps run files bounded; truncation is recorded
+
+
+def log_evidence_to_dict(evidence: LogEvidence,
+                         max_lines: int = SAVED_LINES_PER_SERVICE) -> dict[str, Any]:
+    """JSON-safe snapshot of collected logs, stored with the experiment's run record."""
+    services: dict[str, Any] = {}
+    limitations = list(evidence.limitations)
+    for svc, logs in evidence.services.items():
+        lines = logs.lines
+        dropped = 0
+        if len(lines) > max_lines:
+            # Keep the start (fault onset) and the end (recovery) of the window.
+            head, tail = max_lines // 2, max_lines - max_lines // 2
+            dropped = len(lines) - max_lines
+            lines = lines[:head] + lines[-tail:]
+            limitations.append(
+                f"{svc}: {dropped} log line(s) from the middle of the experiment window were "
+                f"not saved (limit {max_lines} lines per service).")
+        services[svc] = {
+            "status": logs.status,
+            "error": logs.error,
+            "lines_outside_window": logs.lines_outside_window,
+            "lines_not_saved": dropped,
+            "lines": [[iso(ln.timestamp), ln.text] for ln in lines],
+        }
+    return {
+        "version": SAVED_EVIDENCE_VERSION,
+        "collected_at": evidence.collected_at,
+        "window": evidence.window.public(),
+        "services": services,
+        "limitations": limitations,
+    }
+
+
+def log_evidence_from_dict(data: Mapping[str, Any]) -> LogEvidence:
+    """Rebuild :class:`LogEvidence` from :func:`log_evidence_to_dict` output (no Docker access)."""
+    w = data.get("window") or {}
+    window = LogWindow(parse_timestamp(w.get("since")), parse_timestamp(w.get("until")),
+                       w.get("basis") or "unavailable",
+                       float(w.get("padding_seconds") or WINDOW_PADDING_SECONDS))
+    services: dict[str, ServiceLogs] = {}
+    for svc, s in (data.get("services") or {}).items():
+        services[svc] = ServiceLogs(
+            service=svc, status=s.get("status") or "ok", error=s.get("error"),
+            lines_outside_window=int(s.get("lines_outside_window") or 0),
+            lines=[LogLine(svc, parse_timestamp(ts), str(text)) for ts, text in s.get("lines") or []],
+        )
+    return LogEvidence(window=window, services=services,
+                       limitations=list(data.get("limitations") or []),
+                       collected_at=data.get("collected_at") or "")
+
+
+def saved_evidence_overview(data: Mapping[str, Any] | None) -> dict[str, Any]:
+    """What the dashboard shows about saved evidence (counts only, no log text)."""
+    if not data:
+        return {"saved": False}
+    return {
+        "saved": True,
+        "collected_at": data.get("collected_at"),
+        "window": data.get("window"),
+        "services": {svc: {"status": s.get("status"), "lines": len(s.get("lines") or [])}
+                     for svc, s in (data.get("services") or {}).items()},
+        "limitations": list(data.get("limitations") or []),
+    }
+
+
 def _apply_window(logs: ServiceLogs, window: LogWindow) -> None:
     """Second, in-process filter on Docker's timestamps (guards against --since/--until drift)."""
     if window.applied:

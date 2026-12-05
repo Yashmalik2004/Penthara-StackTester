@@ -296,44 +296,76 @@ def test_non_string_llm_content_does_not_crash() -> None:
     assert "## 3. Performance Comparison" in md
 
 
-def test_node_analyze_error_handling_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+def test_executor_has_no_analyzer_dependency() -> None:
+    """Execution and analysis are separate: the executor cannot start the LLM."""
+    import inspect
 
-    def boom(**kw: Any) -> Any:
-        raise RuntimeError("llm down")
-
-    monkeypatch.setattr(executor, "analyze_experiment", boom)
-    out = executor.node_analyze({
-        "results": [make_result()], "current_index": 0,
-        "experiments": [EXPERIMENT.model_dump()], "analyses": [],
-    })
-    assert out["current_index"] == 1
-    assert out["analyses"][0]["rca_markdown"] == "Analysis failed: llm down"
+    assert not hasattr(executor, "analyze_experiment") and not hasattr(executor, "node_analyze")
+    assert "stacktester.analyzer" not in inspect.getsource(executor)
 
 
-# ── 11: executor → analyzer wiring ───────────────────────────
+# ── 11: executor → saved evidence wiring ─────────────────────
 
-def test_node_analyze_passes_this_experiments_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    captured: dict[str, Any] = {}
+def test_collect_evidence_saves_this_experiments_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stacktester import evidence as evidence_mod
 
-    def fake_analyze(**kw: Any) -> dict:
-        captured.update(kw)
-        return {"experiment_id": kw["experiment"].experiment_id, "rca_markdown": "ok",
-                "report_path": ""}
+    windows: list[Any] = []
 
-    monkeypatch.setattr(executor, "analyze_experiment", fake_analyze)
+    def fake_collect(window: Any, **kw: Any) -> Any:
+        windows.append(window)
+        inside = evidence_mod.iso(window.since + (window.until - window.since) / 2)
+        return evidence_mod.log_evidence_from_text(
+            {"api": f"{inside} ERROR redis timeout"}, window=window)
+
+    monkeypatch.setattr(evidence_mod, "collect_window_logs", fake_collect)
     other = make_result()
     other["experiment_id"] = "previous-exp"
     mine = make_result()
-    out = executor.node_analyze({
+    out = executor.node_collect_evidence({
         "results": [other, mine], "current_index": 0,
-        "experiments": [EXPERIMENT.model_dump()], "analyses": [],
+        "experiments": [EXPERIMENT.model_dump()], "evidence": [],
     })
-    assert captured["experiment"].experiment_id == EXPERIMENT.experiment_id
-    assert captured["result"] is mine
-    assert captured["result"]["metrics"]["recovery_status"] == "recovered"
-    assert out["analyses"][0]["rca_markdown"] == "ok"
+    assert out["current_index"] == 1 and "analyses" not in out
+    assert out["evidence"][0]["experiment_id"] == mine["experiment_id"]
+    assert windows[0].since == evidence_mod.experiment_window(mine).since
+    saved = out["evidence"][0]["logs"]
+    assert saved["services"]["api"]["lines"][0][1] == "ERROR redis timeout"
+
+
+def test_collect_evidence_failure_never_aborts_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    from stacktester import evidence as evidence_mod
+
+    def boom(*a: Any, **kw: Any) -> Any:
+        raise RuntimeError("docker unavailable")
+    monkeypatch.setattr(evidence_mod, "collect_window_logs", boom)
+    out = executor.node_collect_evidence({
+        "results": [make_result()], "current_index": 0,
+        "experiments": [EXPERIMENT.model_dump()]})
+    assert out["current_index"] == 1
+    assert "docker unavailable" in out["evidence"][0]["logs"]["limitations"][0]
+
+
+def test_analysis_uses_saved_logs_without_docker_and_reports_stages(tmp_path: Path) -> None:
+    from stacktester import evidence as evidence_mod
+
+    result = make_result()
+    window = evidence_mod.experiment_window(result)
+    inside = evidence_mod.iso(window.since + (window.until - window.since) / 2)
+    saved = evidence_mod.log_evidence_to_dict(evidence_mod.log_evidence_from_text(
+        {"api": f"{inside} ERROR redis timeout"}, window=window))
+    assert saved["services"]["api"]["lines"]
+    saved = json.loads(json.dumps(saved))                      # as read back from the run file
+
+    def no_docker(*a: Any, **kw: Any) -> Any:
+        raise AssertionError("saved evidence must be used; Docker must not be read")
+
+    stages: list[str] = []
+    out = analyze_experiment(EXPERIMENT, result, model=FakeModel(full_report()),
+                             reports_dir=tmp_path, log_runner=no_docker,
+                             saved_logs=saved, progress=stages.append)
+    assert out["status"] == "completed"
+    assert stages == list(analyzer.ANALYSIS_STAGES)
+    assert out["evidence_summary"]["log_window"]["applied"] is True
 
 
 # ── Methodology 1.1 additions ────────────────────────────────
@@ -352,3 +384,42 @@ def test_recovery_window_line_only_for_windowed_results() -> None:
                 "recovery_observation_ended": "healthy"}
     assert ("- Recovery observation: 9 cycle(s) within a 30.00 s window, ended: healthy"
             in build_performance_table(windowed))
+
+
+# ── Deterministic classification is authoritative in the prompt ──
+
+@pytest.mark.parametrize("classification", ["RESILIENT", "PARTIALLY_RESILIENT", "NON_RESILIENT"])
+def test_prompt_states_the_supplied_classification_first(classification: str) -> None:
+    from stacktester.resilience import assess_resilience
+
+    result = make_result()
+    assessment = assess_resilience(result).model_dump(mode="json")
+    assessment["classification"] = classification          # whatever the engine computed
+    result["resilience_assessment"] = assessment
+    model = FakeModel(full_report())
+    generate_rca(EXPERIMENT, result, LOGS, model=model)
+
+    user = model.user
+    assert user.startswith("## Authoritative Resilience Classification")
+    head = user.split("\n## Experiment Configuration", 1)[0]
+    assert f"- Classification: {classification}\n" in head
+    assert "does not decide the classification" in head
+    # The authoritative verdict precedes the health-check evidence.
+    assert user.index("Authoritative Resilience Classification") < user.index("## Execution Result and Health Check")
+
+
+def test_system_prompt_forbids_independent_classification_without_hardcoding_one() -> None:
+    p = analyzer.RCA_SYSTEM_PROMPT
+    assert "RESILIENCE CLASSIFICATION RULES" in p
+    assert "Never assign, infer, upgrade, downgrade or rename it yourself" in p
+    assert "NOT evidence that\n   the experiment is RESILIENT" in p
+    assert "Service recovery is a separate dimension" in p
+    assert "Executive Summary and in the\n   Resilience Assessment" in p
+    # Rules are generic: no experiment-specific verdict is baked in.
+    assert "PARTIALLY_RESILIENT because" not in p and "70/100" not in p
+    assert analyzer.PROMPT_VERSION == "2.2"
+
+
+def test_prompt_without_assessment_forbids_inventing_a_classification() -> None:
+    block = analyzer.authoritative_classification_block(None)
+    assert "Do not assign a classification" in block

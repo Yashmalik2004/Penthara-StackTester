@@ -79,6 +79,11 @@ class Settings:
         return self.data_dir / "plans"
 
     @property
+    def batches_dir(self) -> Path:
+        """Multi-experiment analysis batches (one JSON file each)."""
+        return self.data_dir / "batches"
+
+    @property
     def activity_file(self) -> Path:
         return self.data_dir / "activity.jsonl"
 

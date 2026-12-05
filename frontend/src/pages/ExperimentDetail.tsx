@@ -1,8 +1,9 @@
-import { ArrowLeft, CheckCircle2, Download, HeartPulse, ShieldHalf, Sparkles, XCircle } from "lucide-react";
+import { ArrowLeft, CheckCircle2, Download, HeartPulse, ShieldHalf, XCircle } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useLocation, useParams } from "react-router";
+import { AnalysisWorkflow } from "@/components/AnalysisWorkflow";
 import { AnalyzerInfo, ValidationBadge } from "@/components/AnalyzerInfo";
-import { JobMonitor } from "@/components/JobMonitor";
+import { RevalidateReport } from "@/components/RevalidateReport";
 import { Markdown } from "@/components/Markdown";
 import { MetricsTable } from "@/components/MetricsTable";
 import { PageHeader } from "@/components/PageHeader";
@@ -366,18 +367,25 @@ function RcaCard({ d, reload }: { d: Detail; reload: () => void }) {
   const [starting, setStarting] = useState(false);
   const { job } = useJob(jobId, (j) => {
     reload();
-    if (j.status === "completed") toast({ tone: "success", title: "RCA report generated" });
+    if (j.status === "completed") toast({ tone: "success", title: "Analysis completed" });
     else toast({ tone: "error", title: "Analysis failed", description: j.error ?? undefined });
   });
   const rca = d.rca?.status === "completed" ? d.rca : null;
+  // Re-attach to an analysis already running for this experiment.
+  const runningJobId = d.analysis_job?.job_id;
+  useEffect(() => {
+    if (runningJobId && !jobId) setJobId(runningJobId);
+  }, [runningJobId, jobId]);
 
   const start = async () => {
+    if (starting) return;
     setStarting(true);
     try {
       const j = await api.analyzeExperiment(d.summary.id);
       setJobId(j.job_id);
     } catch (e) {
       toast({ tone: "error", title: "Could not start analysis", description: (e as Error).message });
+      reload();
     } finally {
       setStarting(false);
     }
@@ -401,28 +409,20 @@ function RcaCard({ d, reload }: { d: Detail; reload: () => void }) {
                 <Button size="sm" variant="outline"><Download className="size-3.5" /> Download</Button>
               </a>
             </>
-          ) : (
-            <Button
-              size="sm"
-              variant="primary"
-              onClick={start}
-              loading={starting || job?.status === "running"}
-              disabled={!d.can_analyze || job?.status === "running"}
-              title={d.analyze_unavailable_reason ?? undefined}
-            >
-              <Sparkles className="size-3.5" /> Analyze experiment
-            </Button>
-          )
+          ) : null
         }
       />
       <CardBody>
-        {job && job.status !== "completed" ? <div className="mb-4"><JobMonitor job={job} /></div> : null}
+        <div className="mb-4">
+          <AnalysisWorkflow detail={d} job={job ?? null} starting={starting} onStart={start} />
+        </div>
         {rca ? (
-          <><AnalyzerInfo rca={rca} /><Markdown>{rca.rca_markdown}</Markdown></>
-        ) : d.rca?.status === "failed" ? (
-          <Callout tone="critical" title="RCA generation failed">{d.rca.rca_markdown}</Callout>
+          <>
+            {rca.kind === "run" ? <RevalidateReport key={d.summary.id} recordId={d.summary.id} rca={rca} onRevalidated={reload} /> : null}
+            <AnalyzerInfo rca={rca} /><Markdown>{rca.rca_markdown}</Markdown>
+          </>
         ) : (
-          <EmptyState title="No RCA report" description={d.can_analyze ? "Run the Resilience Analysis Agent to generate one." : d.analyze_unavailable_reason ?? undefined} />
+          <EmptyState title="No RCA report" description={d.can_analyze ? "Click Start Analysis to run the Resilience Analysis Agent on this experiment's saved evidence." : d.analyze_unavailable_reason ?? undefined} />
         )}
       </CardBody>
     </Card>

@@ -2,13 +2,22 @@
 
 * planner   → ``build_planner_graph().invoke(...)``
 * execution → ``build_executor_graph().stream(...)`` (baseline → fault → recovery
-              → metrics → resilience → analyzer, exactly as ``run_executor.py``)
-* analysis  → ``analyzer.analyze_experiment(...)`` for an experiment whose RCA
-              is missing or failed
+              → metrics → resilience → saved evidence, exactly as ``run_executor.py``).
+              The executor never starts an analysis.
+* analysis  → ``analyzer.analyze_experiment(...)`` for one completed experiment,
+              started only by an explicit request (``POST /experiments/{id}/analyze``,
+              the dashboard's "Start Analysis"). It loads the evidence the executor
+              saved; it never re-runs the experiment or touches Toxiproxy.
+* batch     → up to five explicitly selected experiments analysed one after the
+              other with the same ``analyze_experiment`` (each from its own saved
+              evidence, each saved as its own RCA), then one consolidated report
+              from ``consolidated_analysis.consolidate`` — the same agent, another task.
 
-Live progress comes from two places: LangGraph node updates (results/analyses
-as each node completes) and the executor's own log lines, captured per job
-thread. No resilience-test logic is re-implemented here.
+An experiment can be claimed by only one analysis or batch job at a time.
+
+Live progress comes from LangGraph node updates (results/evidence as each node
+completes), the executor's own log lines captured per job thread, and the
+analyzer's stage callback. No resilience-test logic is re-implemented here.
 """
 from __future__ import annotations
 
@@ -25,9 +34,49 @@ logger = logging.getLogger("stacktester.server.jobs")
 
 EXECUTION_STAGES = [
     "queued", "loading_plan", "cooldown", "preflight", "baseline", "injecting_fault",
-    "during_fault", "health_check", "cleanup", "recovery", "analysis",
+    "during_fault", "health_check", "cleanup", "recovery", "collecting_evidence",
     "verifying_cleanup", "summarizing", "completed",
 ]
+
+# Analysis job stages: "initializing", then the analyzer's own ANALYSIS_STAGES.
+ANALYSIS_JOB_STAGES = [
+    "initializing", "loading_evidence", "evaluating_metrics", "examining_logs",
+    "generating_rca", "validating", "saving", "completed",
+]
+
+
+class AnalysisInProgress(RuntimeError):
+    """An analysis job for this experiment is already queued or running."""
+
+    def __init__(self, message: str, record_ids: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.record_ids = record_ids or []
+
+
+MAX_BATCH_EXPERIMENTS = 5
+
+# Batch job stages: per-experiment analyzer stages plus the batch's own steps.
+BATCH_JOB_STAGES = [
+    "initializing_batch", "loading_evidence", "evaluating_metrics", "examining_logs",
+    "generating_rca", "validating", "saving", "moving_to_next",
+    "generating_consolidated", "validating_consolidated", "saving_consolidated", "completed",
+]
+
+STAGE_MESSAGES = {
+    "initializing_batch": "Initializing multi-experiment analysis",
+    "loading_evidence": "Loading experiment evidence",
+    "evaluating_metrics": "Evaluating metrics and recovery behaviour",
+    "examining_logs": "Examining logs and health checks",
+    "generating_rca": "Generating individual RCA",
+    "validating": "Validating report",
+    "saving": "Saving analysis results",
+    "moving_to_next": "Moving to next experiment",
+    "generating_consolidated": "Generating consolidated report",
+    "validating_consolidated": "Validating consolidated report",
+    "saving_consolidated": "Saving consolidated report",
+}
+
+_ACTIVE = ("queued", "running")
 
 # Ordered (pattern, stage) rules matched against executor log messages.
 _STAGE_RULES: list[tuple[re.Pattern[str], str]] = [
@@ -43,7 +92,7 @@ _STAGE_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^Healthcheck after fault"), "cleanup"),
     (re.compile(r"^cleanup: removing fault"), "cleanup"),
     (re.compile(r"^(recovery: observing|recovery: \d+ probe|Skipping recovery)"), "recovery"),
-    (re.compile(r"^node: analyze"), "analysis"),
+    (re.compile(r"^node: collect_evidence"), "collecting_evidence"),
     (re.compile(r"^node: final_cleanup"), "verifying_cleanup"),
     (re.compile(r"^node: summarize"), "summarizing"),
 ]
@@ -53,7 +102,7 @@ _EXP_START = re.compile(r"^━━━ \[(\d+)/(\d+)\] (\S+)")
 _STAGE_FRACTION = {
     "preflight": 0.0, "cooldown": 0.0, "baseline": 0.06, "injecting_fault": 0.10,
     "during_fault": 0.12, "health_check": 0.57, "cleanup": 0.59, "recovery": 0.62,
-    "analysis": 0.92,
+    "collecting_evidence": 0.92,
 }
 _DURING_FAULT_SPAN = 0.45  # from 0.12 to 0.57, advanced by elapsed fault time
 _RECOVERY_SPAN = 0.28      # from 0.62 to 0.90, advanced by elapsed recovery-window time
@@ -83,6 +132,8 @@ class JobManager:
         self.store = store
         self._jobs: dict[str, dict[str, Any]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
+        # experiment record id → job id of the analysis/batch job that owns it
+        self._claims: dict[str, str] = {}
         self._lock = threading.RLock()
         self._execution_lock = threading.Lock()
         logging.getLogger("stacktester").setLevel(logging.INFO)
@@ -205,10 +256,76 @@ class JobManager:
             self._execution_lock.release()
             raise
 
+    # ── analysis claims ──────────────────────────────────────
+    def _claimer(self, rid: str) -> dict[str, Any] | None:
+        job = self._jobs.get(self._claims.get(rid, ""))
+        return job if job and job["status"] in _ACTIVE else None
+
+    def active_analysis(self, rid: str) -> dict[str, Any] | None:
+        """The job analysing this experiment right now (single job, or a batch on this experiment)."""
+        with self._lock:
+            job = self._claimer(rid)
+            if job is None:
+                return None
+            if job["kind"] == "analysis" or job.get("current_record_id") == rid:
+                return self._view(job, include_logs=False)
+        return None
+
+    def queued_in_batch(self, rid: str) -> str | None:
+        """Batch id when this experiment is waiting its turn in a running batch."""
+        with self._lock:
+            job = self._claimer(rid)
+            if job and job["kind"] == "batch" and job.get("current_record_id") != rid:
+                return job["ref"].get("batch_id")
+        return None
+
+    def analysing_record_ids(self) -> set[str]:
+        with self._lock:
+            return {rid for rid in self._claims if self.active_analysis(rid) is not None}
+
+    def _claim_or_raise(self, rids: list[str], job_id: str) -> None:
+        """Caller holds ``self._lock``. Claim all or none."""
+        busy = [rid for rid in rids if self._claimer(rid) is not None]
+        if busy:
+            raise AnalysisInProgress(
+                "Analysis is already running for this experiment." if len(rids) == 1 else
+                f"{len(busy)} selected experiment(s) are already being analysed: {', '.join(busy)}.", busy)
+        for rid in rids:
+            self._claims[rid] = job_id
+
+    def _release(self, job_id: str, rids: list[str] | None = None) -> None:
+        with self._lock:
+            for rid in list(self._claims if rids is None else rids):
+                if self._claims.get(rid) == job_id:
+                    del self._claims[rid]
+
     def start_analysis(self, rid: str, run_id: str, experiment_id: str) -> dict[str, Any]:
-        job = self._new_job("analysis", {"record_id": rid, "run_id": run_id,
-                                         "experiment_id": experiment_id})
+        """Start an explicitly requested analysis. Raises AnalysisInProgress on a duplicate."""
+        with self._lock:   # check and register atomically: two clicks → one job
+            job_id = new_id("analysis")
+            self._claim_or_raise([rid], job_id)
+            job = self._new_job("analysis", {"record_id": rid, "run_id": run_id,
+                                             "experiment_id": experiment_id}, job_id=job_id)
+            job["stage"] = "initializing"
         self._spawn(job, self._run_analysis, run_id, experiment_id)
+        return self._view(job)
+
+    def start_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
+        """Start (or resume) a multi-experiment analysis batch. Raises AnalysisInProgress."""
+        rids = [i["record_id"] for i in batch["experiments"]
+                if i.get("status") not in ("completed", "reused")]
+        with self._lock:
+            job_id = new_id("batch")
+            self._claim_or_raise(rids, job_id)
+            job = self._new_job("batch", {"batch_id": batch["batch_id"]}, job_id=job_id)
+            job["stage"] = "initializing_batch"
+            job["total_experiments"] = len(batch["experiments"])
+            job["completed_experiments"] = sum(
+                1 for i in batch["experiments"] if i.get("status") in ("completed", "reused"))
+        self.store.mutate_batch(batch["batch_id"], lambda b: b.update(
+            job_id=job_id, status="queued", error=None, finished_at=None,
+            stage="initializing_batch", message=STAGE_MESSAGES["initializing_batch"]))
+        self._spawn(job, self._run_batch, batch["batch_id"])
         return self._view(job)
 
     # ── job bookkeeping ──────────────────────────────────────
@@ -262,6 +379,7 @@ class JobManager:
                 self._update(job, status="failed", error=f"{type(exc).__name__}: {exc}")
             finally:
                 root.removeHandler(handler)
+                self._release(job["job_id"])        # never leave an experiment claimed
                 self._update(job, finished_at=utc_now())
                 if job["kind"] == "execution":
                     self._execution_lock.release()
@@ -292,12 +410,18 @@ class JobManager:
             view["logs"] = list(job["logs"][-500:])
         if job["kind"] == "execution":
             view["stages"] = EXECUTION_STAGES
+        elif job["kind"] == "analysis":
+            view["stages"] = ANALYSIS_JOB_STAGES
+        elif job["kind"] == "batch":
+            view["stages"] = BATCH_JOB_STAGES
         return view
 
     @staticmethod
     def _progress(job: dict[str, Any]) -> float:
         if job["status"] == "completed":
             return 1.0
+        if job["kind"] in ("analysis", "batch"):
+            return 0.0   # no time-based estimate for LLM calls; the UI shows stages and counts
         if job["kind"] != "execution":
             return 0.0 if job["status"] == "queued" else 0.5
         total = job.get("total_experiments") or 0
@@ -447,16 +571,13 @@ class JobManager:
             if "results" in delta:
                 r["results"] = jsonable(delta["results"])
                 self._update(job, completed_experiments=len(r["results"]))
-            if "analyses" in delta:
-                analyses = r.setdefault("analyses", {})
-                for a in delta["analyses"] or []:
-                    eid = a.get("experiment_id")
-                    if eid and eid not in analyses:
-                        analyses[eid] = _analysis_record(a, source="executor")
-                        self.store.log_activity(
-                            "analyzer", "generate_rca", analyses[eid]["status"], eid,
-                            {"run_id": run_id, "experiment_id": eid},
-                        )
+            if "evidence" in delta:
+                # Saved before the run is marked completed; loaded by a later analysis.
+                saved = r.setdefault("evidence", {})
+                for item in delta["evidence"] or []:
+                    eid = item.get("experiment_id")
+                    if eid and eid not in saved:
+                        saved[eid] = jsonable(item.get("logs") or {})
             if "partitioned_proxies" in delta:
                 self._update(job, partitioned_proxies=jsonable(delta["partitioned_proxies"]))
             if "cleanup_audit" in delta:
@@ -507,41 +628,228 @@ class JobManager:
         return audit
 
     def _run_analysis(self, job: dict[str, Any], run_id: str, experiment_id: str) -> None:
+        record = self._analyze_one(run_id, experiment_id,
+                                   progress=lambda stage: self._update(job, stage=stage))
+        if record["status"] == "failed":
+            raise RuntimeError(record.get("error") or record["rca_markdown"])
+
+    def _analyze_one(self, run_id: str, experiment_id: str,
+                     progress: Callable[[str], None]) -> dict[str, Any]:
+        """Analyse ONE experiment from its own saved evidence and store its own RCA.
+
+        Shared by single analyses and batches. Never raises: failures are returned
+        (and stored) as a failed record. A failed regeneration never replaces an
+        existing completed report; replaced reports are kept in ``analysis_history``.
+        """
+        from stacktester import evidence as evidence_mod
         from stacktester.analyzer import AnalysisFailed, analyze_experiment
         from stacktester.models import ResilienceTest
 
-        run = self.store.get_run(run_id)
-        if run is None:
-            raise RuntimeError(f"run {run_id} not found")
-        config = self.store.experiment_config(run, experiment_id)
-        result = next((r for r in run.get("results") or []
-                       if r.get("experiment_id") == experiment_id), None)
-        if config is None or result is None:
-            raise RuntimeError("experiment configuration or result not found")
-
-        self._update(job, stage="analysis")
         self.store.log_activity("analyzer", "generate_rca", "started", experiment_id,
                                 {"run_id": run_id, "experiment_id": experiment_id})
         try:
-            # Same model factory (stacktester.llm_config) as the executor's analysis.
+            run = self.store.get_run(run_id)
+            if run is None:
+                raise RuntimeError(f"run {run_id} not found")
+            config = self.store.experiment_config(run, experiment_id)
+            result = next((r for r in run.get("results") or []
+                           if r.get("experiment_id") == experiment_id), None)
+            if config is None or result is None:
+                raise RuntimeError("experiment configuration or result not found")
+            # This experiment's own evidence only; nothing is shared between experiments.
+            saved_logs = (run.get("evidence") or {}).get(experiment_id)
+            if saved_logs is None:
+                progress("loading_evidence")
+                # Runs recorded before evidence was saved at execution time: read the
+                # experiment-window logs from Docker now and say so in the evidence.
+                logger.info("No saved evidence for %s; reading logs from Docker", experiment_id)
+                logs = evidence_mod.collect_window_logs(
+                    evidence_mod.experiment_window(result),
+                    compose_project_dir=str(self.s.project_root))
+                logs.limitations.append(
+                    "These logs were not saved when the experiment ran; they were read from "
+                    "Docker when the analysis started and may be incomplete (rotated or "
+                    "recreated containers).")
+                saved_logs = logs
+            # Model from stacktester.llm_config; evidence as saved by the executor.
             analysis = analyze_experiment(
                 experiment=ResilienceTest(**config),
                 result=result,
                 compose_project_dir=str(self.s.project_root),
                 reports_dir=self.s.reports_dir,
                 source="dashboard",
+                saved_logs=saved_logs,
+                progress=progress,
             )
         except AnalysisFailed as exc:
             analysis = exc.record          # persisted so the dashboard can show why
+        except Exception as exc:  # noqa: BLE001 — reported per experiment, never fatal
+            logger.exception("analysis of %s failed", experiment_id)
+            message = f"{type(exc).__name__}: {exc}"
+            analysis = {"status": "failed", "rca_markdown": f"Analysis failed: {message}",
+                        "report_path": "", "error": message}
         record = _analysis_record(analysis, source="dashboard")
 
         def store_it(r: dict[str, Any]) -> None:
-            r.setdefault("analyses", {})[experiment_id] = record
+            analyses = r.setdefault("analyses", {})
+            previous = analyses.get(experiment_id)
+            if previous and previous.get("status") == "completed":
+                history = r.setdefault("analysis_history", {}).setdefault(experiment_id, [])
+                if record["status"] == "failed":
+                    history.append(record)            # keep the existing report current
+                    return
+                history.append(previous)
+            analyses[experiment_id] = record
         self.store.mutate_run(run_id, store_it)
         self.store.log_activity("analyzer", "generate_rca", record["status"], experiment_id,
                                 {"run_id": run_id, "experiment_id": experiment_id})
-        if record["status"] == "failed":
-            raise RuntimeError(record.get("error") or record["rca_markdown"])
+        return record
+
+    # ── multi-experiment batch ───────────────────────────────
+    def _batch_progress(self, job: dict[str, Any], batch_id: str, stage: str, message: str,
+                        **changes: Any) -> None:
+        self._update(job, stage=stage, **{k: v for k, v in changes.items()
+                                          if k in ("current_record_id", "current_experiment",
+                                                   "completed_experiments")})
+        self.store.mutate_batch(batch_id, lambda b: b.update(
+            stage=stage, message=message,
+            **{k: v for k, v in changes.items() if k in ("current_record_id", "current_index")}))
+
+    def _run_batch(self, job: dict[str, Any], batch_id: str) -> None:
+        try:
+            self._run_batch_steps(job, batch_id)
+        except Exception as exc:
+            message = str(exc) or type(exc).__name__
+
+            def fail(b: dict[str, Any]) -> None:
+                if b.get("status") in ("queued", "running"):
+                    b.update(status="failed", error=message, finished_at=utc_now())
+                for item in b.get("experiments") or []:
+                    if item.get("status") == "running":
+                        item.update(status="failed", error=message, finished_at=utc_now())
+                b.update(current_record_id=None, stage=None)
+            self.store.mutate_batch(batch_id, fail)
+            raise
+
+    def _run_batch_steps(self, job: dict[str, Any], batch_id: str) -> None:
+        from stacktester import llm_config
+        from stacktester.analyzer import AnalysisFailed
+        from stacktester.consolidated_analysis import ExperimentInput, consolidate
+
+        batch = self.store.get_batch(batch_id)
+        if batch is None:
+            raise RuntimeError(f"batch {batch_id} not found")
+
+        def begin(b: dict[str, Any]) -> None:
+            b.update(status="running", started_at=b.get("started_at") or utc_now(),
+                     attempts=int(b.get("attempts") or 0) + 1)
+        self.store.mutate_batch(batch_id, begin)
+        self._batch_progress(job, batch_id, "initializing_batch", STAGE_MESSAGES["initializing_batch"])
+        self.store.log_activity("analyzer", "analyze_batch", "started",
+                                f"{len(batch['experiments'])} experiment(s)", {"batch_id": batch_id})
+
+        # Fail fast (before any experiment) when the shared Analyzer configuration cannot work.
+        view = llm_config.settings_view()
+        if not view.get("valid") or not view.get("api_key_configured"):
+            msg = view.get("error") or (
+                f"{view.get('api_key_env') or 'OPENAI_API_KEY'} is not set: the Resilience Analysis Agent "
+                "cannot run. Set it in the backend environment, restart the backend and retry.")
+            raise RuntimeError(msg)
+
+        items = batch["experiments"]
+        total = len(items)
+        for idx, item in enumerate(items):
+            if item.get("status") in ("completed", "reused"):
+                continue
+            rid, eid = item["record_id"], item["experiment_id"]
+            label = f"Analysing experiment {idx + 1} of {total}: {eid}"
+
+            def mark_running(b: dict[str, Any], i: int = idx) -> None:
+                b["experiments"][i].update(status="running", error=None, started_at=utc_now(),
+                                           finished_at=None, stage="loading_evidence")
+            self.store.mutate_batch(batch_id, mark_running)
+            self._batch_progress(job, batch_id, "loading_evidence", label, current_record_id=rid,
+                                 current_index=idx, current_experiment=eid)
+
+            def on_stage(stage: str, i: int = idx, label: str = label) -> None:
+                self.store.mutate_batch(batch_id, lambda b: b["experiments"][i].update(stage=stage))
+                self._batch_progress(job, batch_id, stage, f"{label} — {STAGE_MESSAGES.get(stage, stage)}")
+
+            record = self._analyze_one(item["run_id"], eid, progress=on_stage)
+            ok = record["status"] == "completed"
+
+            def mark_done(b: dict[str, Any], i: int = idx) -> None:
+                b["experiments"][i].update(
+                    status="completed" if ok else "failed", stage=None, finished_at=utc_now(),
+                    error=None if ok else (record.get("error") or record.get("rca_markdown")),
+                    report_id=rid if ok else b["experiments"][i].get("report_id"),
+                    report_path=record.get("report_path") if ok else b["experiments"][i].get("report_path"),
+                    validation_status=record.get("validation_status") if ok else None,
+                    generated_at=record.get("generated_at") if ok else None)
+            batch = self.store.mutate_batch(batch_id, mark_done) or batch
+            self._release(job["job_id"], [rid])
+            done = sum(1 for i in batch["experiments"] if i.get("status") in ("completed", "reused"))
+            self._update(job, completed_experiments=done)
+            if idx < total - 1:
+                self._batch_progress(job, batch_id, "moving_to_next", STAGE_MESSAGES["moving_to_next"],
+                                     current_record_id=None)
+
+        batch = self.store.get_batch(batch_id) or batch
+        failed = [i for i in batch["experiments"] if i.get("status") not in ("completed", "reused")]
+        if failed:
+            msg = (f"{len(failed)} of {total} individual analyses failed "
+                   f"({', '.join(i['experiment_id'] for i in failed)}). Successful reports are kept; "
+                   "retry the failed experiments to continue. The consolidated report is generated "
+                   "only after every selected experiment has a successful RCA.")
+
+            def partial(b: dict[str, Any]) -> None:
+                b.update(status="partially_failed", error=msg, finished_at=utc_now(),
+                         current_record_id=None, stage=None, message=msg)
+                b["consolidated"] = {"status": "not_started",
+                                     "reason": "Waiting for every individual analysis to succeed."}
+            self.store.mutate_batch(batch_id, partial)
+            self.store.log_activity("analyzer", "analyze_batch", "failed", msg, {"batch_id": batch_id})
+            raise RuntimeError(msg)
+
+        # Consolidation: only from the saved individual reports + structured summaries.
+        self._batch_progress(job, batch_id, "generating_consolidated",
+                             STAGE_MESSAGES["generating_consolidated"], current_record_id=None)
+        self.store.mutate_batch(batch_id, lambda b: b.update(consolidated={"status": "running"}))
+        inputs = []
+        for item in batch["experiments"]:
+            run = self.store.get_run(item["run_id"]) or {}
+            eid = item["experiment_id"]
+            analysis = (run.get("analyses") or {}).get(eid) or {}
+            result = next((r for r in run.get("results") or [] if r.get("experiment_id") == eid), None)
+            config = self.store.experiment_config(run, eid) if run else None
+            if analysis.get("status") != "completed" or result is None or config is None:
+                raise RuntimeError(f"The individual RCA for {eid} is no longer available.")
+            inputs.append(ExperimentInput(record_id=item["record_id"], report_id=item["record_id"],
+                                          configuration=config, result=result, analysis=analysis))
+        try:
+            record = consolidate(
+                batch_id, inputs, reports_dir=self.s.reports_dir, source="dashboard",
+                progress=lambda st: self._batch_progress(job, batch_id, st, STAGE_MESSAGES.get(st, st)))
+        except AnalysisFailed as exc:
+            record = exc.record
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("consolidation of %s failed", batch_id)
+            record = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+        record = jsonable(record)
+        ok = record.get("status") == "completed"
+
+        def finish(b: dict[str, Any]) -> None:
+            b["consolidated"] = record
+            b.update(status="completed" if ok else "failed", finished_at=utc_now(), stage=None,
+                     current_record_id=None,
+                     error=None if ok else f"Consolidated report failed: {record.get('error')}. "
+                                           "Retry to generate it again; individual reports are kept.",
+                     message="Multi-experiment analysis completed" if ok else "Consolidated report failed")
+        self.store.mutate_batch(batch_id, finish)
+        self.store.log_activity("analyzer", "analyze_batch", "completed" if ok else "failed",
+                                f"{total} experiment(s)", {"batch_id": batch_id})
+        if not ok:
+            raise RuntimeError(record.get("error") or "Consolidated report failed.")
 
 
 # Optional fields written by the Analyzer since prompt v2.0; older records lack them.

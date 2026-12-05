@@ -24,7 +24,7 @@ from typing import Any
 from stacktester.models import FaultType
 from stacktester.resilience import ResilienceClassification
 
-VALIDATOR_VERSION = "1.0"
+VALIDATOR_VERSION = "1.1"
 
 PASSED = "passed"
 PASSED_WITH_WARNINGS = "passed_with_warnings"
@@ -221,6 +221,56 @@ def _norm_class(token: str) -> str:
     return re.sub(r"[\s-]", "_", token.strip()).upper()
 
 
+# A classification mention is explanatory (not a claim about THIS experiment) when,
+# within its own clause, it is negated, hypothetical, a threshold or a comparison:
+# "would have been RESILIENT", "not RESILIENT", "a score of 85 is needed for RESILIENT",
+# "RESILIENT (>= 85)". A sentence's other clauses ("... but it was RESILIENT") never
+# excuse a mention.
+_CLAUSE_BREAK = re.compile(r"[;:—–]|\b(?:but|however|whereas|yet|although|though)\b", re.IGNORECASE)
+_CUE_BEFORE = re.compile(
+    r"\b(?:not(?!\s+only)|never|no|nor|neither|rather\s+than|instead\s+of|than|would|could|might|"
+    r"should|if|unless|whether|to\s+(?:be|reach|achieve|attain|earn|become|qualify|count)|"
+    r"(?:required|requires|require|needed|necessary|threshold|minimum|enough|sufficient)\s+(?:for|to|of)|"
+    r"short\s+of|below|above|bands?|ranges?|such\s+as|e\.g\.|versus|vs)\b[^.!?]*$",
+    re.IGNORECASE)
+_CUE_AFTER = re.compile(
+    r"^[\s*_`'\"]*(?:\(\s*(?:[<>≥≤]|>=|<=|at\s+least|score\s*[<>≥≤]|\d+(?:\.\d+)?\s*[-–])|"
+    r"(?:classification\s+)?(?:threshold|band|range|requires?|would|needs?|is\s+reserved)\b)",
+    re.IGNORECASE)
+_WINDOW_WORDS = 5
+_ENUMERATION_MIN = 3     # "RESILIENT, PARTIALLY_RESILIENT or NON_RESILIENT": listing the labels
+
+
+def _clause_before(sentence: str, pos: int) -> str:
+    head = sentence[:pos]
+    cut = 0
+    for m in _CLAUSE_BREAK.finditer(head):
+        cut = m.end()
+    words = head[cut:].split()
+    return " ".join(words[-_WINDOW_WORDS:])
+
+
+def classification_mentions(sentence: str) -> list[tuple[str, bool, re.Match[str]]]:
+    """(classification, is_claim, match) for every classification label in a sentence."""
+    found: list[tuple[str, re.Match[str]]] = [(_norm_class(m.group(1)), m) for m in _CLASS_TOKEN.finditer(sentence)]
+    spans = [m.span(1) for _, m in found]
+    for m in _CLASS_PHRASE.finditer(sentence):
+        if not any(a <= m.start(1) < b for a, b in spans):
+            found.append((_norm_class(m.group(1)), m))
+    enumeration = len({c for c, _ in found}) >= _ENUMERATION_MIN
+    out = []
+    for cls, m in found:
+        explanatory = (enumeration or bool(_CUE_BEFORE.search(_clause_before(sentence, m.start(1))))
+                       or bool(_CUE_AFTER.search(sentence[m.end(1):])))
+        out.append((cls, not explanatory, m))
+    return out
+
+
+def classification_claims(text: str) -> set[str]:
+    """Classifications the text asserts for this experiment (explanatory mentions excluded)."""
+    return {cls for s in sentences(text) for cls, claim, _ in classification_mentions(s) if claim}
+
+
 def check_classification(text: str, ev: Mapping[str, Any]) -> list[Issue]:
     ra = ev.get("resilience_assessment") or {}
     actual = ra.get("classification")
@@ -229,16 +279,15 @@ def check_classification(text: str, ev: Mapping[str, Any]) -> list[Issue]:
     issues: list[Issue] = []
     quoted = False
     for s in sentences(text):
-        claims = {_norm_class(m.group(1)) for m in _CLASS_TOKEN.finditer(s)}
-        claims |= {_norm_class(m.group(1)) for m in _CLASS_PHRASE.finditer(s)}
-        if actual in claims:
+        mentions = classification_mentions(s)
+        if any(cls == actual for cls, _, _ in mentions):
             quoted = True
-        wrong = claims - {actual}
-        if wrong and not _HEDGE.search(s):
+        wrong = sorted({cls for cls, claim, _ in mentions if claim and cls != actual})
+        if wrong:
             issues.append(Issue("classification", "error",
-                                f"Report states classification {', '.join(sorted(wrong))}; "
+                                f"Report states classification {', '.join(wrong)}; "
                                 f"the deterministic classification is {actual}.", _excerpt(s)))
-        if actual != ResilienceClassification.RESILIENT.value:
+        elif actual != ResilienceClassification.RESILIENT.value and not _health_inference(s):
             m = _RESILIENT_CLAIM.search(s)
             if m and not _NEGATION.search(s[:m.end()]) and not re.search(
                     r"partially|non[_\s-]", s[max(0, m.start() - 20):m.end()], re.IGNORECASE):
@@ -248,6 +297,82 @@ def check_classification(text: str, ev: Mapping[str, Any]) -> list[Issue]:
     if not quoted:
         issues.append(Issue("classification", "warning",
                             f"The narrative never quotes the classification ({actual})."))
+    return issues
+
+
+# "The final health check was healthy / the service recovered, so the experiment was resilient."
+_HEALTH_OR_RECOVERY = re.compile(
+    r"health[\s-]*check|\bhealthy\b|\bHTTP\s*200\b|\bstatus\s*(?:=|:|of|was)?\s*['\"`]?ok\b|"
+    r"\brecover(?:ed|s|y|ing)?\b|\bback\s+to\s+normal\b", re.IGNORECASE)
+_RESILIENT_ADJ_CLAIM = re.compile(
+    r"\b(?:experiment|system|application|app|stack|service|api|it|deployment)\b"
+    r"(?:\s+\w+){0,3}?\s+(?:was|is|were|remained|remains|proved(?:\s+to\s+be)?|"
+    r"(?:can\s+be\s+)?(?:considered|deemed|classified\s+as|rated(?:\s+as)?))\s+"
+    r"(?:therefore\s+|thus\s+|overall\s+|fully\s+|highly\s+|completely\s+|entirely\s+)*"
+    r"resilient\b(?!\s+to\b)", re.IGNORECASE)
+_INFERENCE = re.compile(
+    r"\b(?:so|therefore|thus|hence|because|since|as\s+a\s+result|consequently|means?|meaning|"
+    r"implies|implying|confirms?|confirming|proves?|proving|demonstrates?|demonstrating|shows?|"
+    r"showing|indicates?|indicating)\b", re.IGNORECASE)
+
+
+def _health_inference(sentence: str) -> bool:
+    """True when the sentence infers overall resilience from health or recovery."""
+    if not _HEALTH_OR_RECOVERY.search(sentence) or not _INFERENCE.search(sentence):
+        return False
+    for m in _RESILIENT_ADJ_CLAIM.finditer(sentence):
+        before = _clause_before(sentence, m.end())
+        if re.search(r"partially|non[_\s-]", sentence[max(0, m.end() - 30):m.end()], re.IGNORECASE):
+            continue
+        if _CUE_BEFORE.search(before) or re.search(r"\bnot\b|\bnever\b|\bno\b", before, re.IGNORECASE):
+            continue
+        return True
+    return any(cls == ResilienceClassification.RESILIENT.value and claim
+               for cls, claim, _ in classification_mentions(sentence))
+
+
+def check_health_inference(text: str, ev: Mapping[str, Any]) -> list[Issue]:
+    """A healthy final health check or a successful recovery is not overall resilience."""
+    actual = (ev.get("resilience_assessment") or {}).get("classification")
+    if not actual:
+        return []
+    issues: list[Issue] = []
+    for s in sentences(text):
+        if not _health_inference(s):
+            continue
+        if actual != ResilienceClassification.RESILIENT.value:
+            issues.append(Issue(
+                "health_inference", "error",
+                f"Report infers that the experiment is resilient from a healthy health check or "
+                f"successful recovery; the deterministic classification is {actual}. Recovery and "
+                "health are reported separately from the resilience classification.", _excerpt(s)))
+        else:
+            issues.append(Issue(
+                "health_inference", "warning",
+                "Report derives the RESILIENT classification from the health check or recovery; "
+                "it comes from the deterministic resilience assessment.", _excerpt(s)))
+    return issues
+
+
+def check_classification_consistency(markdown: str, ev: Mapping[str, Any]) -> list[Issue]:
+    """Executive summary (1) and Resilience Assessment (11) must state the same, correct class."""
+    actual = (ev.get("resilience_assessment") or {}).get("classification")
+    if not actual:
+        return []
+    sections = split_sections(markdown)
+    summary, assessment = sections.get("1"), sections.get("11")
+    issues: list[Issue] = []
+    claims = {n: classification_claims(body) for n, body in (("1", summary), ("11", assessment)) if body}
+    if "1" in claims and "11" in claims and claims["1"] and claims["11"] and claims["1"] != claims["11"]:
+        issues.append(Issue(
+            "classification_consistency", "error",
+            f"The Executive Summary states {', '.join(sorted(claims['1']))} but the Resilience "
+            f"Assessment states {', '.join(sorted(claims['11']))}; the deterministic classification "
+            f"is {actual}."))
+    if assessment is not None and actual not in classification_claims(assessment):
+        issues.append(Issue("classification_consistency", "warning",
+                            f"The Resilience Assessment section does not state the deterministic "
+                            f"classification ({actual})."))
     return issues
 
 
@@ -550,6 +675,8 @@ def validate_rca(llm_markdown: str, final_markdown: str, evidence: Mapping[str, 
         ("target_service", check_target_service(sections, evidence)),
         ("fault_type", check_fault_type(sections, evidence)),
         ("classification", check_classification(text, evidence)),
+        ("classification_consistency", check_classification_consistency(text, evidence)),
+        ("health_inference", check_health_inference(text, evidence)),
         ("scores", check_scores(text, evidence)),
         ("recovery_status", check_recovery(text, evidence)),
         ("success_error_rates", check_rates(text, evidence)),
@@ -576,6 +703,94 @@ def validate_rca(llm_markdown: str, final_markdown: str, evidence: Mapping[str, 
                     "status": ("failed" if any(i.severity == "error" for i in found)
                                else "warning" if found else "passed")}
                    for name, found in checks],
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+# ── Consolidated (multi-experiment) report validation ────────
+
+# Upper-case classification labels only (the prompt requires the exact labels), so
+# ordinary prose such as "remained resilient to latency" is never treated as a claim.
+_CONS_CLASS_TOKEN = re.compile(
+    r"\b(NON[_ -]RESILIENT|PARTIALLY[_ -]RESILIENT|RESILIENT|NOT[_ ]APPLICABLE)\b")
+_CONS_SCORE_OF_100 = re.compile(r"(?<![\w.])(\d{1,3}(?:\.\d+)?)\s*/\s*100\b")
+_CONS_AGGREGATE_SCORE = re.compile(
+    r"\b(overall|combined|aggregate|average|mean|composite|consolidated)\s+(resilience\s+)?score\b"
+    r"[^.\n]{0,40}?(?<![\w.])\d+(?:\.\d+)?", re.IGNORECASE)
+_CONS_COMMON_CAUSE = re.compile(
+    r"\b(common|shared|same|single)\s+(underlying\s+)?root[- ]cause\b", re.IGNORECASE)
+_CONS_CAUSE_HEDGE = re.compile(
+    r"\b(may|might|possibly|potential(ly)?|hypothes\w*|could|unclear|not|no|cannot|unverified|"
+    r"verify|further|suggests?)\b", re.IGNORECASE)
+
+
+def _normalise_class(token: str) -> str:
+    return re.sub(r"[ -]", "_", token.upper())
+
+
+def validate_consolidated(llm_markdown: str, final_markdown: str,
+                          experiments: Iterable[Mapping[str, Any]],
+                          required_sections: Iterable[str]) -> dict[str, Any]:
+    """Rule-based checks of a consolidated report against the individual, deterministic results.
+
+    ``experiments`` items need ``experiment_id``, ``overall_score`` and ``classification``.
+    Checks only the LLM's own text for claims; never modifies the report.
+    """
+    exps = [dict(e) for e in experiments]
+    text = llm_markdown or ""
+    ids = [e["experiment_id"] for e in exps if e.get("experiment_id")]
+    scores = [float(e["overall_score"]) for e in exps if isinstance(e.get("overall_score"), (int, float))]
+    issues: list[Issue] = []
+
+    for eid in ids:
+        if eid not in text:
+            issues.append(Issue("experiment_coverage", "warning",
+                                f"Experiment {eid} is not mentioned in the narrative."))
+
+    for sentence in sentences(text):
+        named = [e for e in exps if e.get("experiment_id") and e["experiment_id"] in sentence]
+        tokens = {_normalise_class(m.group(1)) for m in _CONS_CLASS_TOKEN.finditer(sentence)}
+        if len(named) == 1 and len(tokens) == 1 and not _NEGATION.search(sentence):
+            claimed, actual = next(iter(tokens)), (named[0].get("classification") or "").upper()
+            if actual and claimed != actual:
+                issues.append(Issue("classification", "error",
+                                    f"{named[0]['experiment_id']} is described as {claimed}, but its "
+                                    f"deterministic classification is {actual}.", _excerpt(sentence)))
+        for m in _CONS_SCORE_OF_100.finditer(sentence):
+            value = _num(m.group(1))
+            if value is not None and not any(_close(value, s) for s in scores):
+                issues.append(Issue("scores", "error",
+                                    f"Score {m.group(1)}/100 does not match any individual "
+                                    "experiment's deterministic score.", _excerpt(sentence)))
+        if _CONS_AGGREGATE_SCORE.search(sentence):
+            issues.append(Issue("aggregate_score", "error",
+                                "The narrative states an aggregate numerical score; no combined score "
+                                "is defined, only the individual deterministic scores.", _excerpt(sentence)))
+        if _CONS_COMMON_CAUSE.search(sentence) and not _CONS_CAUSE_HEDGE.search(sentence):
+            issues.append(Issue("common_root_cause", "warning",
+                                "A common root cause is asserted without qualification; confirm that "
+                                "more than one individual report supports it.", _excerpt(sentence)))
+
+    missing = [title for title in required_sections
+               if not re.search(rf"^##\s*{re.escape(title)}", final_markdown or "",
+                                re.MULTILINE | re.IGNORECASE)]
+    issues += [Issue("required_sections", "error", f"Required section missing: {title}")
+               for title in missing]
+
+    names = ["experiment_coverage", "classification", "scores", "aggregate_score",
+             "common_root_cause", "required_sections"]
+    errors = [asdict(i) for i in issues if i.severity == "error"]
+    warnings = [asdict(i) for i in issues if i.severity == "warning"]
+    status = FAILED if errors else PASSED_WITH_WARNINGS if warnings else PASSED
+    return {
+        "status": status,
+        "validator_version": VALIDATOR_VERSION,
+        "validated_at": datetime.now(timezone.utc).isoformat(),
+        "checks": [{"name": n,
+                    "status": ("failed" if any(i.check == n and i.severity == "error" for i in issues)
+                               else "warning" if any(i.check == n for i in issues) else "passed")}
+                   for n in names],
         "errors": errors,
         "warnings": warnings,
     }

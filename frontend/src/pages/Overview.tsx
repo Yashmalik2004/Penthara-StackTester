@@ -142,7 +142,7 @@ export default function Overview() {
                 </Link>
               ))
             ) : (
-              <EmptyState title="No RCA reports yet" description="The Resilience Analysis Agent writes a report after each executed experiment (requires OPENAI_API_KEY)." />
+              <EmptyState title="No RCA reports yet" description="After an experiment is executed, open the Resilience Analysis Agent and click Start Analysis to generate its report (requires OPENAI_API_KEY)." />
             )}
           </CardBody>
         </Card>

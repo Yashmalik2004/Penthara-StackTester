@@ -268,3 +268,42 @@ def test_structured_evidence_contains_every_required_part() -> None:
 @pytest.mark.parametrize("line", ["", "   "])
 def test_blank_lines_ignored(line: str) -> None:
     assert evidence.parse_log_text("api", line) == []
+
+
+# ── saved evidence (executor → run record → analysis) ───────
+
+def test_saved_log_evidence_round_trips_through_json() -> None:
+    import json
+
+    from stacktester.evidence import (
+        log_evidence_from_dict, log_evidence_to_dict, saved_evidence_overview,
+    )
+
+    window = experiment_window(make_result())
+    logs = log_evidence_from_text(
+        {"api": "2026-12-04T05:50:50.000Z ERROR CB[postgres]: CLOSED -> OPEN\n"
+                "2026-12-04T05:52:30.000Z INFO outside the window"}, window=window)
+    stored = json.loads(json.dumps(log_evidence_to_dict(logs)))
+    restored = log_evidence_from_dict(stored)
+    assert restored.window.since == window.since and restored.window.until == window.until
+    assert [ln.text for ln in restored.services["api"].lines] == ["ERROR CB[postgres]: CLOSED -> OPEN"]
+    assert restored.services["api"].lines_outside_window == 1
+    assert select_log_entries(restored) == select_log_entries(logs)   # same LLM input either way
+    overview = saved_evidence_overview(stored)
+    assert overview["saved"] is True and overview["services"]["api"] == {"status": "ok", "lines": 1}
+    assert saved_evidence_overview(None) == {"saved": False}
+
+
+def test_saved_log_evidence_truncation_is_recorded() -> None:
+    from stacktester.evidence import log_evidence_to_dict
+
+    window = experiment_window(make_result())
+    from datetime import timedelta
+
+    from stacktester.evidence import iso
+    text = "\n".join(f"{iso(window.since + timedelta(seconds=6 + i))} INFO line {i}" for i in range(10))
+    stored = log_evidence_to_dict(log_evidence_from_text({"api": text}, window=window), max_lines=4)
+    api = stored["services"]["api"]
+    kept = len(api["lines"])
+    assert kept == 4 and api["lines_not_saved"] > 0
+    assert any("not saved" in lim for lim in stored["limitations"])

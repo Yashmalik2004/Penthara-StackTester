@@ -39,7 +39,8 @@ export default function Settings() {
                 </Callout>
               ) : null}
               <p className="text-[12px] text-ink-3">
-                Both automatic (executor) and manual (dashboard) analyses use this configuration. It is read from
+                Every analysis uses this configuration. The Resilience Analysis Agent runs only when explicitly started
+                (Start Analysis in the dashboard, or <code>run_executor.py --analyze</code>). It is read from
                 environment variables by the backend, so changes require a backend restart; it cannot be edited here.
                 The API key is never sent to the browser.
               </p>

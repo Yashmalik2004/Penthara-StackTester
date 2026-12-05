@@ -2,13 +2,14 @@ import { useNavigate } from "react-router";
 import type { ExperimentSummary } from "@/lib/types";
 import { fmtNum, fmtScore, fmtTime } from "@/lib/format";
 import { Badge } from "@/components/ui/badge";
+import { analysisStatusInfo } from "@/lib/analysisState";
 import { ClassificationBadge, HealthBadge } from "./status";
 
 export function ExperimentsTable({ rows, compact }: { rows: ExperimentSummary[]; compact?: boolean }) {
   const navigate = useNavigate();
   return (
     <div className="overflow-x-auto">
-      <table className="w-full min-w-[760px] text-[13px]">
+      <table className="w-full min-w-[880px] text-[13px]">
         <thead>
           <tr className="border-b border-line text-left text-xs text-ink-3">
             <th className="px-4 py-2 font-medium">Experiment</th>
@@ -18,6 +19,7 @@ export function ExperimentsTable({ rows, compact }: { rows: ExperimentSummary[];
             <th className="px-3 py-2 text-right font-medium">Score</th>
             <th className="px-3 py-2 font-medium">Resilience</th>
             <th className="px-3 py-2 font-medium">Health</th>
+            <th className="px-3 py-2 font-medium">Analysis</th>
             <th className="px-4 py-2 font-medium">Executed</th>
           </tr>
         </thead>
@@ -49,6 +51,9 @@ export function ExperimentsTable({ rows, compact }: { rows: ExperimentSummary[];
               <td className="px-3 py-2.5 text-right font-medium tabular-nums text-ink">{fmtScore(r.overall_score)}</td>
               <td className="px-3 py-2.5"><ClassificationBadge value={r.classification} /></td>
               <td className="px-3 py-2.5"><HealthBadge value={r.health_status} /></td>
+              <td className="whitespace-nowrap px-3 py-2.5">
+                <Badge tone={analysisStatusInfo(r.analysis_status).tone}>{analysisStatusInfo(r.analysis_status).label}</Badge>
+              </td>
               <td className="whitespace-nowrap px-4 py-2.5 text-ink-3">{fmtTime(r.started_at)}</td>
             </tr>
           ))}

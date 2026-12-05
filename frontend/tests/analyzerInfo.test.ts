@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   LEGACY_REPORT_TEXT, formatDuration, formatUsage, isLegacyReport, providerModel, sourceLabel, validationInfo,
+  validationSummary,
 } from "../src/lib/analyzerInfo.ts";
 
 const META = {
@@ -46,4 +47,12 @@ test("durations and sources are human readable", () => {
   assert.equal(formatDuration(null), "—");
   assert.equal(sourceLabel("executor"), "Automatic (executor run)");
   assert.equal(sourceLabel("dashboard"), "Manual (dashboard)");
+});
+
+test("validation summary names the status and the validator version", () => {
+  assert.equal(validationSummary("failed", "1.0"), "Validation Failed — Validator v1.0");
+  assert.equal(validationSummary("passed", "1.1"), "Validation Passed — Validator v1.1");
+  assert.equal(validationSummary("passed_with_warnings", "1.1"), "Validation Passed with Warnings — Validator v1.1");
+  assert.equal(validationSummary(undefined, undefined), "Not validated");
+  assert.equal(validationSummary("passed", null), "Validation Passed");
 });

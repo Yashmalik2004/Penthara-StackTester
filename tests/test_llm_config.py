@@ -109,13 +109,12 @@ def test_missing_api_key_produces_clear_failure(tmp_path: Path) -> None:
     assert record["analyzer"]["usage"] is None
 
 
-def test_executor_records_missing_key_failure() -> None:
-    out = executor.node_analyze({"results": [make_result()], "current_index": 0,
-                                 "experiments": [EXPERIMENT.model_dump()], "analyses": []})
-    analysis = out["analyses"][0]
-    assert analysis["status"] == "failed"
-    assert "OPENAI_API_KEY is not set" in analysis["error"]
-    assert analysis["analyzer"]["source"] == "executor"
+def test_executor_runs_without_an_api_key() -> None:
+    """Execution never needs the LLM: evidence is saved, no analysis is attempted."""
+    out = executor.node_collect_evidence({"results": [make_result()], "current_index": 0,
+                                          "experiments": [EXPERIMENT.model_dump()]})
+    assert out["current_index"] == 1 and "analyses" not in out
+    assert out["evidence"][0]["experiment_id"] == EXPERIMENT.experiment_id
 
 
 def test_errors_never_contain_api_keys() -> None:
@@ -131,7 +130,7 @@ def test_errors_never_contain_api_keys() -> None:
 
 # ── 20. one factory for both paths ──────────────────────────
 
-def test_executor_path_uses_the_central_factory(
+def test_explicit_cli_analysis_uses_the_central_factory(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     built: list[AnalyzerLLMConfig] = []
@@ -144,12 +143,15 @@ def test_executor_path_uses_the_central_factory(
     monkeypatch.setattr(llm_config, "create_analyzer_model", factory)
     monkeypatch.setattr(analyzer, "REPORTS_DIR", tmp_path)
     monkeypatch.setenv("STACKTESTER_ANALYZER_MODEL", "gpt-4.1-mini")
-    out = executor.node_analyze({"results": [make_result()], "current_index": 0,
-                                 "experiments": [EXPERIMENT.model_dump()], "analyses": []})
-    analysis = out["analyses"][0]
+    import run_executor
+
+    plan = {"experiments": [EXPERIMENT.model_dump(mode="json")]}
+    executed = {"results": [make_result()],
+                "evidence": [{"experiment_id": EXPERIMENT.experiment_id, "logs": None}]}
+    analysis = run_executor.analyze_results(plan, executed, str(tmp_path))[0]
     assert fake.calls == 1 and built[0].model == "gpt-4.1-mini"
     assert analysis["analyzer"]["model"] == "gpt-4.1-mini"        # actual config, not a constant
-    assert analysis["analyzer"]["source"] == "executor"
+    assert analysis["analyzer"]["source"] == "cli"
 
 
 # ── 6–8. metadata ───────────────────────────────────────────
@@ -167,7 +169,7 @@ def test_provider_model_and_usage_are_persisted(tmp_path: Path) -> None:
     assert meta["response_model"] == "gpt-4o-mini-2024-07-18"
     assert meta["usage"] == {"input_tokens": 4500, "output_tokens": 1800, "total_tokens": 6300}
     assert meta["response_id"] == "chatcmpl-abc123"
-    assert meta["prompt_version"] == analyzer.PROMPT_VERSION == "2.1"
+    assert meta["prompt_version"] == analyzer.PROMPT_VERSION == "2.2"
     assert meta["source"] == "dashboard" and meta["status"] == "completed"
     assert meta["validation_status"] == out["validation_status"]
     assert meta["duration_seconds"] >= meta["llm_duration_seconds"] >= 0

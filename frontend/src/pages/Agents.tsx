@@ -4,10 +4,13 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
+import { AnalysisWorkflow } from "@/components/AnalysisWorkflow";
 import { AnalyzerInfo, ValidationBadge } from "@/components/AnalyzerInfo";
 import { JobMonitor } from "@/components/JobMonitor";
 import { Markdown } from "@/components/Markdown";
 import { MetricsTable } from "@/components/MetricsTable";
+import { MultiAnalysis } from "@/components/MultiAnalysis";
+import { RevalidateReport } from "@/components/RevalidateReport";
 import { PageHeader } from "@/components/PageHeader";
 import { ResilienceBreakdown } from "@/components/ResilienceBreakdown";
 import { ClassificationBadge, HealthBadge, PlanStatusBadge } from "@/components/status";
@@ -20,8 +23,10 @@ import { Field, Select, Textarea } from "@/components/ui/form";
 import { useToast } from "@/components/ui/toast";
 import { api, ApiError } from "@/lib/api";
 import { fmtRelative, fmtSec, fmtTime, humanize } from "@/lib/format";
+import { analysisStatusInfo } from "@/lib/analysisState";
 import { useApi } from "@/lib/hooks";
 import { extractSection } from "@/lib/markdown";
+import { MAX_SELECTION, pruneSelection, selectionBlocker } from "@/lib/multiAnalysis";
 import { planActions, shortError } from "@/lib/planStatus";
 import type { ResilienceTest, Job, PlanListItem, PlanRecord } from "@/lib/types";
 import { useJob } from "@/lib/useJob";
@@ -39,7 +44,7 @@ export default function Agents() {
     <>
       <PageHeader
         title="AI Agents"
-        description="Two LLM agents. The Resilience Test Executor between them is deterministic and does not use an LLM."
+        description="Agent 1 plans, the deterministic Resilience Test Executor tests, and Agent 2 analyses only when you click Start Analysis."
       />
       <div className="mb-5 grid gap-3 md:grid-cols-2" role="tablist">
         <AgentTab
@@ -54,7 +59,7 @@ export default function Agents() {
           onClick={() => setTab("analyzer")}
           icon={<FileSearch className="size-4" />}
           title="Resilience Analysis Agent"
-          text="Analyzes completed experiments and generates root cause analysis reports."
+          text="On your request, analyses a completed experiment's saved evidence and writes the root cause analysis report."
         />
       </div>
       {tab === "planner" ? <PlannerPanel /> : <AnalyzerPanel />}
@@ -125,7 +130,7 @@ function PlannerPanel() {
     else toast({ tone: "error", title: "Planner failed", description: j.error ?? undefined });
   });
   const execJob = useJob(execJobId, (j) => {
-    if (j.status === "completed") toast({ tone: "success", title: "Plan execution finished" });
+    if (j.status === "completed") toast({ tone: "success", title: "Plan execution finished", description: "Results and evidence are saved. Open the Resilience Analysis Agent and click Start Analysis to generate the RCA." });
     else toast({ tone: "error", title: "Execution failed", description: j.error ?? undefined });
   });
 
@@ -641,22 +646,64 @@ function Hypothesis({ index, e }: { index: number; e: ResilienceTest }) {
 
 // ── Analyzer ────────────────────────────────────────────────
 
+const MULTI_SELECTION_KEY = "stacktester.analysis.multiSelection";
+
 function AnalyzerPanel() {
   const toast = useToast();
   const [params, setParams] = useSearchParams();
   const experiments = useApi(api.experiments, []);
+  const multi = params.get("mode") === "multi";
   const selected = params.get("experiment") ?? experiments.data?.[0]?.id ?? null;
-  const detail = useApi(() => api.experiment(selected!), [selected], { enabled: !!selected });
+  const detail = useApi(() => api.experiment(selected!), [selected], { enabled: !!selected && !multi });
+  // Multi-selection, kept across mode switches and page refreshes (this browser tab).
+  const [multiSelected, setMultiSelectedState] = useState<string[]>(() => {
+    try {
+      return JSON.parse(sessionStorage.getItem(MULTI_SELECTION_KEY) ?? "[]") as string[];
+    } catch {
+      return [];
+    }
+  });
+  const setMultiSelected = (ids: string[]) => {
+    setMultiSelectedState(ids);
+    sessionStorage.setItem(MULTI_SELECTION_KEY, JSON.stringify(ids));
+  };
+  // Drop ids that are no longer selectable (deleted, or now running elsewhere).
+  useEffect(() => {
+    if (!experiments.data) return;
+    const ok = new Set(experiments.data.filter((e) => !selectionBlocker(e)).map((e) => e.id));
+    const pruned = pruneSelection(multiSelected, ok);
+    if (pruned.length !== multiSelected.length) setMultiSelected(pruned);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [experiments.data]);
+
+  const setMode = (toMulti: boolean, experimentId?: string) => {
+    const next = new URLSearchParams(params);
+    if (toMulti) {
+      next.set("mode", "multi");
+      const current = experiments.data?.find((e) => e.id === selected);
+      if (!multiSelected.length && current && !selectionBlocker(current)) setMultiSelected([current.id]);
+    } else {
+      next.delete("mode");
+      const keep = experimentId ?? multiSelected[0];
+      if (keep) next.set("experiment", keep);
+    }
+    setParams(next, { replace: true });
+  };
   const [jobId, setJobId] = useState<string>();
   const [starting, setStarting] = useState(false);
   const { job } = useJob(jobId, (j: Job) => {
     detail.reload();
     experiments.reload();
-    if (j.status === "completed") toast({ tone: "success", title: "RCA report generated" });
+    if (j.status === "completed") toast({ tone: "success", title: "Analysis completed" });
     else toast({ tone: "error", title: "Analysis failed", description: j.error ?? undefined });
   });
 
   useEffect(() => setJobId(undefined), [selected]);
+  // Re-attach to an analysis that is already running (page reload, navigation, another tab).
+  const runningJobId = detail.data?.analysis_job?.job_id;
+  useEffect(() => {
+    if (runningJobId && !jobId) setJobId(runningJobId);
+  }, [runningJobId, jobId]);
 
   const select = (id: string) => {
     const next = new URLSearchParams(params);
@@ -666,27 +713,61 @@ function AnalyzerPanel() {
 
   const start = async () => {
     if (!selected) return;
+    if (starting) return;                 // a second click while the request is in flight
     setStarting(true);
     try {
       const j = await api.analyzeExperiment(selected);
       setJobId(j.job_id);
+      experiments.reload();
     } catch (e) {
       toast({ tone: "error", title: "Could not start analysis", description: (e as Error).message });
+      detail.reload();
     } finally {
       setStarting(false);
     }
   };
 
   const d = detail.data;
+  // The job for this experiment only (ignore a stale job from a previous selection).
+  const activeJob = job && job.ref?.record_id === selected ? job : null;
   const rca = d?.rca?.status === "completed" ? d.rca : null;
   const recommendations = rca ? extractSection(rca.rca_markdown, "9. Recommendations") : null;
+
+  const modeToggle = (
+    <label className="flex w-fit cursor-pointer items-center gap-2 text-[13px] text-ink-2">
+      <input
+        type="checkbox"
+        className="size-4"
+        checked={multi}
+        onChange={(e) => setMode(e.target.checked)}
+      />
+      Do you want to select more than one experiment?
+      <span className="text-ink-3">(up to {MAX_SELECTION}, analysed one after another, plus a consolidated report)</span>
+    </label>
+  );
+
+  if (multi) {
+    return (
+      <div className="space-y-4">
+        <Card><CardBody>{modeToggle}</CardBody></Card>
+        <MultiAnalysis
+          experiments={experiments.data}
+          selected={multiSelected}
+          onSelectedChange={setMultiSelected}
+          onViewRca={(id) => setMode(false, id)}
+          onExperimentsChanged={experiments.reload}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
       <Card>
-        <CardBody className="flex flex-col gap-3 md:flex-row md:items-end">
+        <CardBody className="space-y-3">
+        <div className="flex flex-col gap-3 md:flex-row md:items-end">
           <div className="flex-1">
-            <Field label="Completed experiment" htmlFor="exp-select">
+            <Field label="Select Experiment" htmlFor="exp-select">
               {experiments.error ? (
                 <ErrorState error={experiments.error} onRetry={experiments.reload} />
               ) : (
@@ -700,7 +781,8 @@ function AnalyzerPanel() {
                   {experiments.data?.map((x) => (
                     <option key={x.id} value={x.id}>
                       {x.experiment_id} — {x.target_service}/{x.fault_type} — {fmtTime(x.started_at)}
-                      {x.rca_status === "completed" ? (x.rca_validation_status === "failed" ? " — RCA ✓ (validation failed)" : " — RCA ✓") : ""}
+                      {" — "}{analysisStatusInfo(x.analysis_status).label}
+                      {x.rca_status === "completed" && x.rca_validation_status === "failed" ? " (validation failed)" : ""}
                     </option>
                   ))}
                 </Select>
@@ -708,17 +790,6 @@ function AnalyzerPanel() {
             </Field>
           </div>
           <div className="flex gap-2">
-            {d && !rca ? (
-              <Button
-                variant="primary"
-                onClick={start}
-                loading={starting || job?.status === "running"}
-                disabled={!d.can_analyze || job?.status === "running"}
-                title={d.analyze_unavailable_reason ?? "Run the Resilience Analysis Agent"}
-              >
-                <Sparkles className="size-3.5" /> Analyze experiment
-              </Button>
-            ) : null}
             {rca ? (
               <a href={api.reportDownloadUrl(rca.report_id)} download>
                 <Button variant="outline"><Download className="size-3.5" /> Download report</Button>
@@ -730,6 +801,8 @@ function AnalyzerPanel() {
               </Link>
             ) : null}
           </div>
+        </div>
+        {modeToggle}
         </CardBody>
       </Card>
 
@@ -737,16 +810,22 @@ function AnalyzerPanel() {
         <Card><EmptyState title="No completed experiments" description="The Analyzer works on experiments executed by the Resilience Test Executor." action={<Link to="/new"><Button size="sm">New experiment</Button></Link>} /></Card>
       ) : null}
       {detail.error ? <ErrorState error={detail.error} onRetry={detail.reload} /> : null}
-      {d && !rca && !d.can_analyze && d.analyze_unavailable_reason ? (
-        <Callout tone="neutral" title="Analysis unavailable">{d.analyze_unavailable_reason}</Callout>
-      ) : null}
-      {d?.rca?.status === "failed" && !job ? (
-        <Callout tone="critical" title="Previous analysis failed">{d.rca.rca_markdown}</Callout>
-      ) : null}
-      {job ? (
+      {d ? (
         <Card>
-          <CardHeader title="Resilience Analysis Agent run" description={job.job_id} />
-          <CardBody><JobMonitor job={job} /></CardBody>
+          <CardHeader
+            title="Resilience Analysis Agent"
+            description="Starts only when you click Start Analysis. Uses the evidence saved by the Resilience Test Executor."
+            icon={<Sparkles className="size-4" />}
+          />
+          <CardBody>
+            <AnalysisWorkflow detail={d} job={activeJob} starting={starting} onStart={start} />
+            {activeJob?.logs?.length ? (
+              <details className="mt-4 rounded-md border border-line bg-panel-2 px-3 py-2 text-[13px]">
+                <summary className="cursor-pointer text-ink-2">Agent log ({activeJob.logs.length} lines)</summary>
+                <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-ink-3">{activeJob.logs.join("\n")}</pre>
+              </details>
+            ) : null}
+          </CardBody>
         </Card>
       ) : null}
 
@@ -802,12 +881,20 @@ function AnalyzerPanel() {
           <Card>
             <CardHeader
               title="RCA report"
-              description={rca ? `Generated ${fmtTime(rca.generated_at)}${rca.missing_sections.length ? ` · missing sections: ${rca.missing_sections.join(", ")}` : " · all 11 sections present"}` : "Not generated"}
+              description={rca ? `Generated ${fmtTime(rca.generated_at)}${rca.missing_sections.length ? ` · missing sections: ${rca.missing_sections.join(", ")}` : " · all 11 sections present"}` : analysisStatusInfo(d.analysis_status).label}
               actions={rca ? <ValidationBadge status={rca.validation_status} /> : null}
             />
             <CardBody>
-              {rca ? <><AnalyzerInfo rca={rca} /><Markdown>{rca.rca_markdown}</Markdown></> : (
-                <EmptyState title="No RCA report for this experiment" description={d.can_analyze ? "Use “Analyze experiment” to run the Resilience Analysis Agent." : d.analyze_unavailable_reason ?? undefined} />
+              {rca ? (
+                <>
+                  {rca.kind === "run" ? (
+                    <RevalidateReport key={d.summary.id} recordId={d.summary.id} rca={rca}
+                                      onRevalidated={() => { detail.reload(); experiments.reload(); }} />
+                  ) : null}
+                  <AnalyzerInfo rca={rca} /><Markdown>{rca.rca_markdown}</Markdown>
+                </>
+              ) : (
+                <EmptyState title="No RCA report for this experiment" description={d.can_analyze ? "Click Start Analysis above to run the Resilience Analysis Agent on this experiment's saved evidence." : d.analyze_unavailable_reason ?? undefined} />
               )}
             </CardBody>
           </Card>

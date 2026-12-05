@@ -51,13 +51,13 @@ The LLMs assist with experiment planning and explanatory analysis. Fault injecti
 - Includes evidence, unavailable-dimension reasons, warnings, and classification overrides in each assessment.
 
 ### AI-powered root cause analysis
-- Supplies the experiment, structured metrics, grouped probe errors, health response, resilience assessment, and recent Docker Compose logs to the Resilience Analysis Agent.
+- Supplies the experiment, structured metrics, grouped probe errors, health response, resilience assessment, and the experiment-window Docker Compose logs saved at execution time to the Resilience Analysis Agent, only when the user starts the analysis.
 - Generates an RCA report with observed facts, supported conclusions, hypotheses, severity, confidence, and recommendations.
 - Inserts the performance and resilience tables from Python-calculated values; the surrounding narrative is LLM-generated and should be reviewed.
 
 ## 4. Architecture
 
-StackTester has two independent LLM agents, the Resilience Planning Agent and the Resilience Analysis Agent. Between them, the Resilience Test Executor is deterministic infrastructure orchestration, not a third AI agent. The execution graph invokes the Resilience Analysis Agent after each experiment, but applying faults, probing, computing metrics, and scoring do not use an LLM.
+StackTester has two independent LLM agents, the Resilience Planning Agent and the Resilience Analysis Agent. Between them, the Resilience Test Executor is deterministic infrastructure orchestration, not a third AI agent. Agent 1 plans, the executor tests, and Agent 2 analyses only when the user explicitly asks it to: the executor saves each experiment's evidence and never starts an analysis. Applying faults, probing, computing metrics, and scoring do not use an LLM.
 
 ### Resilience Planning Agent
 
@@ -65,7 +65,7 @@ The Resilience Planning Agent parses a Compose document, summarizes service role
 
 ### Resilience Test Executor
 
-The Resilience Test Executor (`stacktester/executor.py`) runs an approved resilience test plan: pre-flight checks, baseline probes, fault injection through Toxiproxy, during-fault probes, cleanup, recovery observation and scoring. It does not call an LLM except to hand each finished test to the Resilience Analysis Agent.
+The Resilience Test Executor (`stacktester/executor.py`) runs an approved resilience test plan: pre-flight checks, baseline probes, fault injection through Toxiproxy, during-fault probes, cleanup, recovery observation and scoring. After each experiment it saves the evidence (the result plus the service logs for the experiment's own time window, read with `docker compose logs`) with the run, then marks the experiment as awaiting analysis. It never calls an LLM.
 
 ### Resilience Analysis Agent
 
@@ -87,8 +87,8 @@ flowchart LR
     Cleanup --> Recovery[Recovery window<br/>PUT/GET probes]
     Recovery --> Metrics[Deterministic metrics]
     Metrics --> Score[Deterministic resilience score]
-    Score --> Evidence[Metrics + observations<br/>+ health + logs]
-    Evidence --> Analyzer[Resilience Analysis Agent<br/>LLM RCA]
+    Score --> Evidence[Saved evidence<br/>metrics + observations + health + logs]
+    Evidence -. user clicks Start Analysis .-> Analyzer[Resilience Analysis Agent<br/>LLM RCA]
     Analyzer --> Report[Markdown RCA report]
 
     subgraph LocalStack[Docker Compose test stack]
@@ -126,7 +126,8 @@ For each experiment in the plan's `execution_order`, the implementation performs
 10. Observe recovery when injection succeeded: probe every two seconds until two consecutive healthy cycles, or until the 30-second window ends. The window is longer than the demo API's 15-second circuit-breaker timeout.
 11. Calculate stage metrics and recovery status/time.
 12. Assess resilience from the collected measurements and health data.
-13. Collect recent Docker Compose logs and generate the RCA with the Resilience Analysis Agent.
+13. Save the evidence: the experiment's service logs for its own time window (`docker compose logs --since/--until`), stored with the result.
+14. Mark the experiment as completed and awaiting analysis. The Resilience Analysis Agent runs later, only when the user clicks **Start Analysis** (or passes `--analyze` on the CLI). It loads the saved evidence; it never re-runs the experiment or injects a fault.
 
 After the last experiment, a final sweep verifies every Toxiproxy instance (`cleanup_audit` in the report). If injection fails, during-fault and recovery observations are skipped, cleanup is still attempted, and the assessment is `NOT_APPLICABLE`. Active application probes currently support only Redis and PostgreSQL; other fault targets are not actively probed.
 
@@ -177,6 +178,7 @@ The overall score is the weighted mean of available dimensions, re-normalized by
 │   ├── metrics.py            # Stage metrics and recovery calculations
 │   ├── resilience.py         # Deterministic scoring and classification
 │   ├── analyzer.py           # Resilience Analysis Agent and RCA report generation
+│   ├── consolidated_analysis.py # Same agent: consolidated multi-experiment report
 │   ├── client.py             # Toxiproxy REST client
 │   ├── scenarios.py          # Scripted fault scenarios
 │   └── server/               # Dashboard control-plane API (FastAPI)
@@ -258,7 +260,7 @@ python run_executor.py
 
 Optional flags: `--cooldown SECONDS` (default 20), `--recovery-window SECONDS` (default 30), `--preflight-timeout SECONDS` (default 30) and `--bandwidth-payload BYTES` (default 4096, `0` to disable).
 
-The executor reads `resilience_test_plan.json`, runs the experiments, then invokes the Resilience Analysis Agent for each result. There is no separate Analyzer CLI. Execution reports are written to `execution_report.json`; RCA Markdown is written under `reports/`.
+The executor reads `resilience_test_plan.json`, runs the experiments and saves each experiment's evidence. It does not start the Resilience Analysis Agent unless you pass `--analyze`, which analyses every executed experiment from its saved evidence after execution and the final cleanup verification have finished. Execution reports are written to `execution_report.json`; RCA Markdown is written under `reports/`.
 
 ### Run a custom experiment plan
 
@@ -293,6 +295,10 @@ Open `http://localhost:5173`. Vite proxies `/api` to `http://127.0.0.1:8090` (ov
 
 The dashboard provides an overview, the Planner and Analyzer agents, a single-experiment form, experiment history and detail pages, an RCA report browser, and an infrastructure view. Runs execute in a background thread through `build_executor_graph()`; only one run is allowed at a time. Dashboard plans and runs are stored as JSON under `data/` (git-ignored), so history survives restarts. The last CLI `execution_report.json` and existing `reports/*.md` files are shown read-only.
 
+Analysis is explicit. On **AI Agents → Resilience Analysis Agent**, select an executed experiment and click **Start Analysis** (`POST /api/experiments/{id}/analyze`). Each experiment shows *Analysis not started*, *Analysis running*, *Analysis completed* or *Analysis failed* (`analysis_status`; `GET /api/experiments/{id}/analysis` returns the status, running job and result). While it runs, the page shows the stage the backend has actually reached (loading evidence, evaluating metrics, examining logs, generating the RCA, validating, saving). A second request while one is running is rejected with HTTP 409. A failed analysis can be retried with **Retry Analysis**; the experiment is not run again. Analysis cannot start while the executor is still running the experiment's plan. Experiments recorded before evidence was saved at execution time are analysed from logs read from Docker when the analysis starts, and the report's evidence limitations say so. Existing RCA reports are never regenerated automatically.
+
+**Multi-experiment analysis.** On the same tab, tick *Do you want to select more than one experiment?* to select up to five executed experiments (running experiments and experiments that cannot be analysed are not selectable; experiments that already have an RCA are marked and, per experiment, either reused or explicitly regenerated). **Start Analysis for All Selected Experiments** (`POST /api/analysis-batches`) analyses them *one after another* with the same Resilience Analysis Agent, each from its own saved evidence and each saved as its own RCA. Only when every selected experiment has a successful RCA does the same agent and model write one **consolidated report** (14 sections) from the individual reports and compact per-experiment summaries (configuration, stage metrics, deterministic scores and classifications, evidence limitations) — never from raw logs. Experiment, availability/performance and report-reference tables are rendered by Python, no combined score is calculated, and the consolidated narrative is validated against the individual scores and classifications. Batch progress (per-experiment *Pending / Running / Completed / Failed*, `Progress: N / M`, and the current operation) is persisted in `data/batches/<batch_id>.json` (`GET /api/analysis-batches/{id}`), so it survives navigation and browser refresh. If an experiment fails, the others continue, successful reports are kept, and `POST /api/analysis-batches/{id}/retry` analyses only what did not succeed before consolidating. An experiment can be analysed by only one job at a time (HTTP 409 otherwise). Experiments are never re-run and no fault is injected.
+
 Optional control-plane settings:
 
 | Variable | Default |
@@ -312,7 +318,7 @@ Optional control-plane settings:
 | `STACKTESTER_ANALYZER_TEMPERATURE` | `0.3` (0.0 – 2.0) |
 | `STACKTESTER_ANALYZER_TIMEOUT_SECONDS` | `120` (5 – 600, per LLM request) |
 
-The Analyzer settings apply to both automatic (executor) and manual (dashboard) analyses and are shown on the Settings page; changing them requires restarting the backend. Authentication uses `OPENAI_API_KEY`, which is never returned to the browser.
+The Analyzer settings apply to every analysis (dashboard Start Analysis and `run_executor.py --analyze`) and are shown on the Settings page; changing them requires restarting the backend. Authentication uses `OPENAI_API_KEY`, which is never returned to the browser.
 
 If the control-plane API stops while a run is in progress, its shutdown hook runs the same final Toxiproxy sweep and stores the audit on the run.
 
@@ -378,6 +384,8 @@ The requests succeeded, but the significant measured latency increase reduced th
 | Generated experiment plan | `resilience_test_plan.json` | Validated plan emitted by the Planner CLI. |
 | Execution report | `execution_report.json` | Experiment status, health response, stage observations, injection/cleanup state, metrics, resilience assessment, and timings. |
 | RCA report | `reports/stacktester_report_<experiment_id>.md` | Eleven-section report with measured tables and LLM narrative. |
+| Consolidated report | `reports/stacktester_consolidated_<batch_id>.md` | Fourteen-section cross-experiment analysis from a multi-experiment analysis; individual reports are kept unchanged. |
+| Analysis batch | `data/batches/<batch_id>.json` | Selected experiments, per-experiment status and report references, consolidated report, errors and timestamps. |
 
 These are local generated outputs and are excluded from Git by `.gitignore`. The RCA narrative is generated by an LLM; review its prose even though numeric tables are rendered from Python-computed values.
 

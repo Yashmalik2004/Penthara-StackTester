@@ -220,7 +220,7 @@ export interface PlanListItem {
 
 export interface Job {
   job_id: string;
-  kind: "planner" | "execution" | "analysis";
+  kind: "planner" | "execution" | "analysis" | "batch";
   status: JobStatus;
   stage: string | null;
   stages: string[] | null;
@@ -235,6 +235,8 @@ export interface Job {
   total_experiments: number;
   log_count: number;
   logs: string[] | null;
+  /** Batch jobs: the experiment record being analysed now. */
+  current_record_id?: string | null;
 }
 
 export interface ExperimentSummary {
@@ -258,6 +260,33 @@ export interface ExperimentSummary {
   rca_status: "completed" | "failed" | "missing";
   /** null for reports generated before RCA validation existed (legacy). */
   rca_validation_status?: ValidationStatus | null;
+  /** Explicit-analysis lifecycle; the Resilience Analysis Agent only starts on request. */
+  analysis_status?: AnalysisStatus;
+  /** True when the executor saved this experiment's service logs at execution time. */
+  evidence_saved?: boolean;
+  /** Whether the experiment can be selected for analysis (single or multi), and why not. */
+  analysis_eligible?: boolean;
+  analysis_ineligible_reason?: string | null;
+}
+
+export type AnalysisStatus = "not_started" | "running" | "completed" | "failed";
+
+export interface SavedEvidenceOverview {
+  saved: boolean;
+  collected_at?: string | null;
+  window?: { since: string | null; until: string | null; applied: boolean; basis: string } | null;
+  services?: Record<string, { status: string; lines: number }>;
+  limitations?: string[];
+}
+
+export interface AnalysisStatusView {
+  experiment_record_id: string;
+  analysis_status: AnalysisStatus;
+  job: Job | null;
+  can_analyze: boolean;
+  analyze_unavailable_reason: string | null;
+  evidence: SavedEvidenceOverview;
+  rca: RcaInfo | null;
 }
 
 export type ValidationStatus = "passed" | "passed_with_warnings" | "failed";
@@ -303,6 +332,32 @@ export interface RcaValidation {
   checks: { name: string; status: "passed" | "warning" | "failed" }[];
   errors: ValidationIssue[];
   warnings: ValidationIssue[];
+  /** Set when the result came from re-validating an existing report. */
+  revalidated?: boolean;
+  validated_text?: "raw_llm_output" | "final_report";
+}
+
+/** A replaced validation result (or a marker that the report was never validated). */
+export interface ValidationHistoryEntry {
+  status: ValidationStatus | null;
+  validator_version: string | null;
+  validated_at: string | null;
+  replaced_at: string;
+  errors?: ValidationIssue[];
+  warnings?: ValidationIssue[];
+  note?: string;
+}
+
+export interface RevalidationResult {
+  experiment_record_id: string;
+  experiment_id: string;
+  report_id: string;
+  validation_status: ValidationStatus;
+  validator_version: string;
+  revalidated_at: string;
+  validation: RcaValidation;
+  previous_validation: RcaValidation | null;
+  validation_history: ValidationHistoryEntry[];
 }
 
 export interface EvidenceSummary {
@@ -321,13 +376,16 @@ export interface RcaInfo {
   generated_at: string | null;
   source: string;
   report_id: string;
-  kind: "run" | "file";
+  kind: "run" | "file" | "consolidated";
   analyzer?: AnalyzerMetadata;
   validation_status?: ValidationStatus;
   validation?: RcaValidation;
   evidence_summary?: EvidenceSummary;
   raw_llm_output?: string;
   error?: string;
+  /** Earlier validation results replaced by re-validation, oldest first. */
+  validation_history?: ValidationHistoryEntry[];
+  revalidated_at?: string;
 }
 
 export interface RunView {
@@ -351,11 +409,15 @@ export interface ExperimentDetail {
   run: RunView;
   can_analyze: boolean;
   analyze_unavailable_reason: string | null;
+  analysis_status?: AnalysisStatus;
+  /** The analysis job currently running for this experiment, if any. */
+  analysis_job?: Job | null;
+  evidence?: SavedEvidenceOverview;
 }
 
 export interface ReportSummary {
   report_id: string;
-  kind: "run" | "file";
+  kind: "run" | "file" | "consolidated";
   title: string;
   experiment_id: string | null;
   experiment_record_id: string | null;
@@ -505,4 +567,68 @@ export interface AnalyzerSettings {
   env_vars: { provider: string; model: string; temperature: string; timeout_seconds: string };
   editable: boolean;
   restart_required: boolean;
+}
+
+// ── Multi-experiment analysis ───────────────────────────────
+
+export type BatchStatus = "queued" | "running" | "completed" | "partially_failed" | "failed" | "interrupted";
+export type BatchItemStatus = "pending" | "running" | "completed" | "reused" | "failed";
+
+export interface BatchExperiment {
+  record_id: string;
+  run_id: string;
+  experiment_id: string;
+  target_service: string | null;
+  fault_type: string | null;
+  overall_score: number | null;
+  classification: Classification | null;
+  executed_at: string | null;
+  /** analyse = no report yet; reuse = existing report kept; regenerate = explicitly re-analysed. */
+  mode: "analyse" | "reuse" | "regenerate";
+  status: BatchItemStatus;
+  stage: string | null;
+  error: string | null;
+  report_id: string | null;
+  report_path: string | null;
+  validation_status: ValidationStatus | null;
+  generated_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  analysis_status: AnalysisStatus | null;
+}
+
+export interface ConsolidatedInfo {
+  status: "not_started" | "running" | "completed" | "failed";
+  reason?: string;
+  report_id?: string;
+  rca_markdown?: string;
+  report_path?: string | null;
+  generated_at?: string | null;
+  missing_sections?: string[];
+  experiment_ids?: string[];
+  analyzer?: AnalyzerMetadata & { task?: string };
+  validation_status?: ValidationStatus;
+  validation?: RcaValidation;
+  error?: string;
+}
+
+export interface BatchView {
+  batch_id: string;
+  status: BatchStatus;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string | null;
+  attempts: number;
+  job_id: string | null;
+  job: Job | null;
+  stage: string | null;
+  message: string | null;
+  current_record_id: string | null;
+  current_index: number | null;
+  error: string | null;
+  experiments: BatchExperiment[];
+  progress: { total: number; completed: number; failed: number; running: number; pending: number };
+  consolidated: ConsolidatedInfo | null;
+  can_retry: boolean;
 }

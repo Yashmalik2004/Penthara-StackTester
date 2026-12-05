@@ -2,6 +2,7 @@ import { CheckCircle2, Circle, Download, ExternalLink, FileText, Search } from "
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { Markdown } from "@/components/Markdown";
+import { RevalidateReport } from "@/components/RevalidateReport";
 import { PageHeader } from "@/components/PageHeader";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -20,6 +21,11 @@ export default function Reports() {
   const [q, setQ] = useState("");
   const selected = params.get("report") ?? list.data?.[0]?.report_id ?? null;
   const report = useApi(() => api.report(selected!), [selected], { enabled: !!selected });
+  // Validation metadata of dashboard-run reports (re-validation is available for these).
+  const recordId = report.data?.kind === "run" ? report.data.experiment_record_id : null;
+  const analysis = useApi(() => api.analysisStatus(recordId!), [recordId], { enabled: !!recordId });
+  const storedRca = recordId && analysis.data?.rca?.status === "completed" && analysis.data.rca.report_id === recordId
+    ? analysis.data.rca : null;
 
   const rows = useMemo(() => {
     const n = q.trim().toLowerCase();
@@ -67,7 +73,7 @@ export default function Reports() {
                     >
                       <div className="truncate font-mono text-xs text-ink">{x.experiment_id ?? x.title}</div>
                       <div className="mt-1 flex items-center gap-1.5 text-[11px] text-ink-3">
-                        <Badge tone={x.kind === "run" ? "accent" : "neutral"}>{x.kind === "run" ? "dashboard" : "file"}</Badge>
+                        <Badge tone={x.kind === "file" ? "neutral" : "accent"}>{x.kind === "run" ? "dashboard" : x.kind === "consolidated" ? "consolidated" : "file"}</Badge>
                         <span className="truncate">{fmtTime(x.generated_at)}</span>
                         {x.missing_sections.length ? <Badge tone="warn">{11 - x.missing_sections.length}/11</Badge> : null}
                       </div>
@@ -92,7 +98,7 @@ export default function Reports() {
               <Card className="min-w-0">
                 <CardHeader
                   title={<span className="font-mono">{r.title}</span>}
-                  description={`${r.kind === "run" ? "Stored with a dashboard run" : "reports/ directory"} · ${fmtTime(r.generated_at, true)} · ${fmtBytes(r.size_bytes)}`}
+                  description={`${r.kind === "run" ? "Stored with a dashboard run" : r.kind === "consolidated" ? "Consolidated multi-experiment analysis" : "reports/ directory"} · ${fmtTime(r.generated_at, true)} · ${fmtBytes(r.size_bytes)}`}
                   actions={
                     <>
                       {r.experiment_record_id ? (
@@ -106,7 +112,12 @@ export default function Reports() {
                     </>
                   }
                 />
-                <CardBody><Markdown>{r.markdown}</Markdown></CardBody>
+                <CardBody>
+                  {storedRca && recordId ? (
+                    <RevalidateReport key={recordId} recordId={recordId} rca={storedRca} onRevalidated={analysis.reload} />
+                  ) : null}
+                  <Markdown>{r.markdown}</Markdown>
+                </CardBody>
               </Card>
               <Card className="h-fit xl:sticky xl:top-20">
                 <CardHeader title="Required sections" description={`${r.present_sections.length} of ${sections.length || 11} present`} />

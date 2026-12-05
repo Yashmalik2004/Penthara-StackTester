@@ -30,6 +30,16 @@ export function validationInfo(status: string | null | undefined) {
     ?? { label: status, tone: "neutral" as InfoTone, description: "" };
 }
 
+/** "Validation Failed — Validator v1.0" / "Not validated". */
+export function validationSummary(
+  status: string | null | undefined, validatorVersion: string | null | undefined,
+): string {
+  if (!status) return "Not validated";
+  const label = { passed: "Validation Passed", passed_with_warnings: "Validation Passed with Warnings",
+    failed: "Validation Failed" }[status] ?? `Validation ${status}`;
+  return validatorVersion ? `${label} — Validator v${validatorVersion}` : label;
+}
+
 /** A report generated before provenance was recorded (prompt v1 / imported files). */
 export function isLegacyReport(rca: Pick<RcaInfo, "analyzer"> | null | undefined): boolean {
   return !rca?.analyzer;
@@ -59,8 +69,9 @@ export function formatUsage(usage: TokenUsage | null | undefined): string | null
 
 export function sourceLabel(source: string | null | undefined): string {
   switch (source) {
-    case "executor": return "Automatic (executor run)";
+    case "executor": return "Automatic (executor run)";   // reports created before analysis became explicit
     case "dashboard": return "Manual (dashboard)";
+    case "cli": return "Explicit (run_executor.py --analyze)";
     case "file": return "Imported report file";
     default: return source || "—";
   }
