@@ -73,7 +73,7 @@ export default function Overview() {
         <Card className="xl:col-span-2">
           <CardHeader
             title="Resilience trend"
-            description="Overall score per experiment in execution order (from stacktester/resilience.py)."
+            description="Overall score per experiment in execution order."
           />
           <CardBody>
             {!s ? (
