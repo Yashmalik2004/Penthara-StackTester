@@ -107,8 +107,8 @@ function ReadyState({ starting, onStart }: { starting: boolean; onStart: () => v
     <div className="flex flex-col gap-3 rounded-lg border border-accent/40 bg-accent-soft/40 p-4 sm:flex-row sm:items-center">
       <div className="flex-1 text-[13px] text-ink-2">
         <div className="mb-0.5 flex items-center gap-1.5 font-medium text-ink"><Sparkles className="size-4 text-accent" /> Ready for analysis</div>
-        The Resilience Analysis Agent runs only when you start it. It reads the saved evidence; it does not
-        re-run the experiment, inject a fault or change any container.
+        {/* The Resilience Analysis Agent runs only when you start it. It reads the saved evidence; it does not
+        re-run the experiment, inject a fault or change any container. */}
       </div>
       <Button variant="primary" onClick={onStart} loading={starting} disabled={starting} className="h-10 px-5">
         {starting ? null : <Play className="size-4" />} Start Analysis

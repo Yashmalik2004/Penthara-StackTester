@@ -44,7 +44,7 @@ export default function Agents() {
     <>
       <PageHeader
         title="AI Agents"
-        description="Agent 1 plans, the deterministic Resilience Test Executor tests, and Agent 2 analyses only when you click Start Analysis."
+        description="Agent 1 plans, the deterministic Resilience Test Executor tests, and Agent 2 analyses."
       />
       <div className="mb-5 grid gap-3 md:grid-cols-2" role="tablist">
         <AgentTab
@@ -59,7 +59,7 @@ export default function Agents() {
           onClick={() => setTab("analyzer")}
           icon={<FileSearch className="size-4" />}
           title="Resilience Analysis Agent"
-          text="On your request, analyses a completed experiment's saved evidence and writes the root cause analysis report."
+          text="Analyse a completed experiment's saved evidence and writes RCA report."
         />
       </div>
       {tab === "planner" ? <PlannerPanel /> : <AnalyzerPanel />}
@@ -814,7 +814,6 @@ function AnalyzerPanel() {
         <Card>
           <CardHeader
             title="Resilience Analysis Agent"
-            description="Starts only when you click Start Analysis. Uses the evidence saved by the Resilience Test Executor."
             icon={<Sparkles className="size-4" />}
           />
           <CardBody>
